@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,16 @@ def align_passage(full_text: str, passage_text: str) -> dict[str, Any]:
             "end_char": end_char, "occurrences": 1}
 
 
+def _filename_key(value: str) -> str:
+    """Normalize filename punctuation and Unicode for candidate lookup."""
+    stem = Path(value).stem
+    normalized = unicodedata.normalize("NFKC", stem).casefold()
+    return "".join(
+        char for char in normalized
+        if char.isalnum()
+    )
+
+
 def _canonical_text_files(text_root: Path) -> tuple[list[Path], str]:
     """Return all TXT candidates so annotation evidence can resolve mirror copies."""
     return sorted(text_root.rglob("*.txt")), "all_available_txt_files_scored_by_annotation_evidence"
@@ -134,8 +145,9 @@ def align_cuad_annotations(
 
     selected_files, selection_strategy = _canonical_text_files(text_root)
     txt_index: dict[str, list[Path]] = {}
+
     for path in selected_files:
-        txt_index.setdefault(path.stem.casefold(), []).append(path)
+        txt_index.setdefault(_filename_key(path.name), []).append(path)
 
     contract_rows: list[dict[str, Any]] = []
     text_cache: dict[str, str] = {}
@@ -159,7 +171,7 @@ def align_cuad_annotations(
             continue
 
         source_reference = refs[0]
-        stem = Path(source_reference).stem.casefold()
+        stem = _filename_key(source_reference)
         candidates = txt_index.get(stem, [])
         if not candidates:
             contract_rows.append({
@@ -183,7 +195,7 @@ def align_cuad_annotations(
         content_groups: dict[str, list[tuple[Path, str]]] = {}
         for candidate in candidates:
             candidate_text = _read_text(candidate)
-            identity_text = candidate_text.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+            identity_text = candidate_text.replace("\r\n", "\n").replace("\r", "\n")
             content_groups.setdefault(_sha256(identity_text), []).append(
                 (candidate, candidate_text)
             )

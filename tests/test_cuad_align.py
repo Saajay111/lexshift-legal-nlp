@@ -187,9 +187,11 @@ def test_identical_duplicate_files_collapse_to_one_candidate(tmp_path: Path):
     second_dir = text_root / "Part_II"
     first_dir.mkdir(parents=True)
     second_dir.mkdir(parents=True)
-    clause = "This Agreement is governed by Delaware law.\\n"
-    (first_dir / "ContractC.txt").write_text(clause, encoding="utf-8")
-    (second_dir / "ContractC.txt").write_text(clause.replace("\\n", "\\r\\n"), encoding="utf-8")
+    clause = "This Agreement is governed by Delaware law.\n"
+    (first_dir / "ContractC.txt").write_text(clause, encoding="utf-8", newline="")
+    (second_dir / "ContractC.txt").write_text(
+        clause.replace("\n", "\r\n"), encoding="utf-8", newline=""
+    )
 
     annotations = pd.DataFrame([{
         "contract_id": "ContractC.pdf",
@@ -247,3 +249,14 @@ def test_distinct_duplicate_filename_tie_remains_ambiguous(tmp_path: Path):
     assert manifest.iloc[0]["distinct_content_count"] == 2
     assert manifest.iloc[0]["status"] == "ambiguous_full_text_filename"
     assert aligned.iloc[0]["alignment_status"] == "ambiguous_full_text_filename"
+
+def test_filename_key_normalizes_unicode_and_punctuation():
+    assert cuad_align._filename_key("MACY'S,INC.pdf") == (
+        cuad_align._filename_key("MACY_S,INC.txt")
+    )
+    assert cuad_align._filename_key("MOELIS&CO.pdf") == (
+        cuad_align._filename_key("MOELIS_CO.txt")
+    )
+    assert cuad_align._filename_key("LECLANCHE\u0301 S.A..pdf") == (
+        cuad_align._filename_key("LECLANCHÉ S.A..txt")
+    )
