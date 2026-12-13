@@ -104,6 +104,64 @@ def align_passage(full_text: str, passage_text: str) -> dict[str, Any]:
             "end_char": end_char, "occurrences": 1}
 
 
+def _align_ordered_fragments(full_text: str, passage_text: str) -> dict[str, Any]:
+    """Find exact-whitespace-normalized fragments and count ordered sequences."""
+    normalized_full, source_offsets = _normalized_with_offsets(full_text)
+    fragments: list[dict[str, Any]] = []
+    normalized_hits: list[list[int]] = []
+    normalized_lengths: list[int] = []
+
+    for fragment_index, fragment_text in enumerate(passage_text.split("<omitted>")):
+        normalized_fragment, _ = _normalized_with_offsets(fragment_text)
+        if not normalized_fragment:
+            continue
+
+        hits = _all_occurrences(normalized_full, normalized_fragment)
+        matches = [
+            {
+                "start_char": source_offsets[hit],
+                "end_char": source_offsets[hit + len(normalized_fragment) - 1] + 1,
+            }
+            for hit in hits
+        ]
+        fragments.append({
+            "fragment_index": fragment_index,
+            "text": fragment_text,
+            "occurrence_count": len(hits),
+            "matches": matches,
+        })
+        normalized_hits.append(hits)
+        normalized_lengths.append(len(normalized_fragment))
+
+    sequence_count = 0
+    if normalized_hits and all(normalized_hits):
+        sequence_counts = [1] * len(normalized_hits[0])
+        previous_ends = [
+            hit + normalized_lengths[0] for hit in normalized_hits[0]
+        ]
+        for hits, fragment_length in zip(
+            normalized_hits[1:], normalized_lengths[1:], strict=True
+        ):
+            next_counts: list[int] = []
+            previous_index = 0
+            possible_sequences = 0
+            for hit in hits:
+                while (
+                    previous_index < len(previous_ends)
+                    and previous_ends[previous_index] <= hit
+                ):
+                    possible_sequences = min(
+                        2, possible_sequences + sequence_counts[previous_index]
+                    )
+                    previous_index += 1
+                next_counts.append(possible_sequences)
+            sequence_counts = next_counts
+            previous_ends = [hit + fragment_length for hit in hits]
+        sequence_count = min(2, sum(sequence_counts))
+
+    return {"sequence_count": sequence_count, "fragments": fragments}
+
+
 def _filename_key(value: str) -> str:
     """Normalize filename punctuation and Unicode for candidate lookup."""
     stem = Path(value).stem
@@ -253,7 +311,8 @@ def align_cuad_annotations(
             "source_reference": source_reference,
             "candidate_file_count": len(candidates),
             "distinct_content_count": len(content_groups),
-            "selected_text_path": selected_path.relative_to(text_root).as_posix(),            "candidate_match_scores": json.dumps(score_details, sort_keys=True),
+            "selected_text_path": selected_path.relative_to(text_root).as_posix(),
+            "candidate_match_scores": json.dumps(score_details, sort_keys=True),
             "selection_reason": selection_reason,
             "selected_candidate_match_count": int(selected_score),
             "status": "matched_full_text",
@@ -264,6 +323,11 @@ def align_cuad_annotations(
     manifest = pd.DataFrame(contract_rows)
     status_by_contract = manifest.set_index("contract_id")["status"].to_dict()
     alignment_rows: list[dict[str, Any]] = []
+    fragment_alignment_outcomes = {
+        "matched_unique_sequence": 0,
+        "multiple_sequences": 0,
+        "no_valid_sequence": 0,
+    }
     for row in annotations.itertuples(index=False):
         is_positive = bool(row.presence)
         base = {
@@ -275,6 +339,7 @@ def align_cuad_annotations(
             alignment_rows.append({
                 **base, "alignment_status": "not_applicable_contract_level_negative",
                 "start_char": None, "end_char": None, "occurrences": 0,
+                "passage_text": None, "fragment_alignment_json": None,
             })
             continue
         if status_by_contract.get(row.contract_id) != "matched_full_text":
@@ -282,13 +347,43 @@ def align_cuad_annotations(
                 **base, "alignment_status": status_by_contract.get(
                     row.contract_id, "contract_missing_from_manifest"
                 ), "start_char": None, "end_char": None, "occurrences": 0,
+                "passage_text": None, "fragment_alignment_json": None,
             })
             continue
         result = align_passage(text_cache[str(row.contract_id)], row.passage_text)
+        passage_text = None
+        fragment_alignment_json = None
+        if (
+            result["status"] == "not_found"
+            and isinstance(row.passage_text, str)
+            and "<omitted>" in row.passage_text
+        ):
+            fragment_alignment = _align_ordered_fragments(
+                text_cache[str(row.contract_id)], row.passage_text
+            )
+            sequence_count = fragment_alignment["sequence_count"]
+            passage_text = row.passage_text
+            fragment_alignment_json = json.dumps(
+                fragment_alignment, ensure_ascii=False
+            )
+            if sequence_count == 1:
+                result = {
+                    "status": "ordered_fragments_matched",
+                    "start_char": None,
+                    "end_char": None,
+                    "occurrences": None,
+                }
+                fragment_alignment_outcomes["matched_unique_sequence"] += 1
+            elif sequence_count > 1:
+                fragment_alignment_outcomes["multiple_sequences"] += 1
+            else:
+                fragment_alignment_outcomes["no_valid_sequence"] += 1
         alignment_rows.append({
             **base, "alignment_status": result["status"],
             "start_char": result["start_char"], "end_char": result["end_char"],
             "occurrences": result["occurrences"],
+            "passage_text": passage_text,
+            "fragment_alignment_json": fragment_alignment_json,
         })
 
     alignments = pd.DataFrame(alignment_rows)
@@ -309,6 +404,7 @@ def align_cuad_annotations(
         "alignment_status": {
             str(k): int(v) for k, v in alignments["alignment_status"].value_counts().items()
         },
+        "ordered_fragment_alignment": fragment_alignment_outcomes,
         "full_text_files_considered": len(selected_files),
         "full_text_selection_strategy": selection_strategy,
         "negative_rows_are_not_passage_examples": True,

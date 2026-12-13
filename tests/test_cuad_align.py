@@ -1,9 +1,31 @@
+import json
 from pathlib import Path
 
 import pandas as pd
 
 from lexshift import cuad_align
 from lexshift.cuad_align import align_cuad_annotations, align_passage
+
+
+def _run_fragment_alignment(tmp_path: Path, text: str, passage: str):
+    txt_dir = tmp_path / "txt"
+    txt_dir.mkdir(parents=True)
+    (txt_dir / "ContractFragment.txt").write_text(
+        text, encoding="utf-8", newline=""
+    )
+    annotations = pd.DataFrame([{
+        "contract_id": "ContractFragment.pdf",
+        "source_reference": "ContractFragment.pdf",
+        "clause_category": "anti_assignment",
+        "presence": True,
+        "passage_id": "p1",
+        "passage_text": passage,
+    }])
+    csv_path = tmp_path / "annotations.csv"
+    annotations.to_csv(csv_path, index=False)
+    report = align_cuad_annotations(csv_path, txt_dir, tmp_path / "out")
+    aligned = pd.read_csv(tmp_path / "out" / "cuad_passage_alignment.csv")
+    return aligned.iloc[0], report
 
 
 def test_unique_match_recovers_offsets_across_whitespace():
@@ -260,3 +282,117 @@ def test_filename_key_normalizes_unicode_and_punctuation():
     assert cuad_align._filename_key("LECLANCHE\u0301 S.A..pdf") == (
         cuad_align._filename_key("LECLANCHÉ S.A..txt")
     )
+
+
+def test_ordered_fragments_store_exact_text_and_separate_offsets(tmp_path: Path):
+    passage = "First clause.<omitted>Final clause."
+    text = "First   clause. Intervening contract text. Final clause."
+    row, report = _run_fragment_alignment(tmp_path, text, passage)
+
+    assert row["alignment_status"] == "ordered_fragments_matched"
+    assert pd.isna(row["start_char"])
+    assert pd.isna(row["end_char"])
+    assert pd.isna(row["occurrences"])
+    assert row["passage_text"] == passage
+    details = json.loads(row["fragment_alignment_json"])
+    assert details["sequence_count"] == 1
+    assert [fragment["fragment_index"] for fragment in details["fragments"]] == [0, 1]
+    assert [fragment["text"] for fragment in details["fragments"]] == [
+        "First clause.", "Final clause."
+    ]
+    for fragment in details["fragments"]:
+        match = fragment["matches"][0]
+        assert text[match["start_char"]:match["end_char"]].replace("   ", " ") == (
+            fragment["text"]
+        )
+    assert report["ordered_fragment_alignment"]["matched_unique_sequence"] == 1
+
+
+def test_repeated_fragment_can_have_one_unique_ordered_sequence(tmp_path: Path):
+    row, _ = _run_fragment_alignment(
+        tmp_path, "A before B. A after.", "A<omitted>B."
+    )
+
+    details = json.loads(row["fragment_alignment_json"])
+    assert row["alignment_status"] == "ordered_fragments_matched"
+    assert details["sequence_count"] == 1
+    assert details["fragments"][0]["occurrence_count"] == 2
+    assert details["fragments"][1]["occurrence_count"] == 1
+
+
+def test_multiple_ordered_sequences_remain_not_found(tmp_path: Path):
+    row, report = _run_fragment_alignment(
+        tmp_path, "A B A B", "A<omitted>B"
+    )
+
+    details = json.loads(row["fragment_alignment_json"])
+    assert row["alignment_status"] == "not_found"
+    assert pd.isna(row["start_char"])
+    assert pd.isna(row["end_char"])
+    assert details["sequence_count"] == 2
+    assert report["ordered_fragment_alignment"]["multiple_sequences"] == 1
+
+
+def test_ambiguous_whole_passage_with_marker_does_not_use_fragment_fallback(
+    tmp_path: Path,
+):
+    passage = "Clause A<omitted>Clause B."
+    row, _ = _run_fragment_alignment(
+        tmp_path, f"{passage} {passage}", passage
+    )
+
+    assert row["alignment_status"] == "ambiguous_multiple_matches"
+    assert row["occurrences"] == 2
+    assert pd.isna(row["fragment_alignment_json"])
+
+
+def test_missing_fragment_remains_not_found(tmp_path: Path):
+    row, report = _run_fragment_alignment(
+        tmp_path, "A is present.", "A<omitted>Z"
+    )
+
+    details = json.loads(row["fragment_alignment_json"])
+    assert row["alignment_status"] == "not_found"
+    assert [fragment["occurrence_count"] for fragment in details["fragments"]] == [1, 0]
+    assert details["sequence_count"] == 0
+    assert report["ordered_fragment_alignment"]["no_valid_sequence"] == 1
+
+
+def test_fragment_matching_does_not_casefold_or_strip_punctuation(tmp_path: Path):
+    case_row, _ = _run_fragment_alignment(
+        tmp_path / "case", "Alpha and Beta.", "alpha<omitted>Beta."
+    )
+    punctuation_row, _ = _run_fragment_alignment(
+        tmp_path / "punctuation", "first clause and final clause.",
+        "first-clause<omitted>final clause.",
+    )
+
+    assert case_row["alignment_status"] == "not_found"
+    assert json.loads(case_row["fragment_alignment_json"])["fragments"][0][
+        "occurrence_count"
+    ] == 0
+    assert punctuation_row["alignment_status"] == "not_found"
+    assert json.loads(punctuation_row["fragment_alignment_json"])["fragments"][0][
+        "occurrence_count"
+    ] == 0
+
+
+def test_fragments_found_only_out_of_order_remain_not_found(tmp_path: Path):
+    row, _ = _run_fragment_alignment(
+        tmp_path, "B then A", "A<omitted>B"
+    )
+
+    details = json.loads(row["fragment_alignment_json"])
+    assert row["alignment_status"] == "not_found"
+    assert [fragment["occurrence_count"] for fragment in details["fragments"]] == [1, 1]
+    assert details["sequence_count"] == 0
+
+
+def test_empty_fragments_are_skipped_without_renumbering(tmp_path: Path):
+    passage = "<omitted>A<omitted><omitted>B<omitted>"
+    row, _ = _run_fragment_alignment(tmp_path, "A between B", passage)
+
+    details = json.loads(row["fragment_alignment_json"])
+    assert row["alignment_status"] == "ordered_fragments_matched"
+    assert row["passage_text"] == passage
+    assert [fragment["fragment_index"] for fragment in details["fragments"]] == [1, 3]
