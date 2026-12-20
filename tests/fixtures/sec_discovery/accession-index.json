@@ -1,0 +1,19 @@
+{
+  "directory": {
+    "name": "000000000125000001",
+    "parent": "/Archives/edgar/data/1",
+    "item": [
+      {
+        "name": "filing.htm",
+        "sequence": "1",
+        "type": "8-K"
+      },
+      {
+        "name": "exhibit-10.htm",
+        "sequence": "2",
+        "type": "EX-10.1",
+        "description": "Synthetic agreement"
+      }
+    ]
+  }
+}

@@ -1,0 +1,1247 @@
+import json
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from lexshift.sec_discovery import (
+    DiscoveryConfig,
+    DiscoveryInput,
+    DiscoveryInputKind,
+    DocumentRole,
+    discover_from_inputs,
+    discovery_to_manifest,
+    resume_discovery,
+)
+from lexshift.sec_manifest import manifest_to_json, validate_sec_manifest
+from lexshift.sec_schema import FailureCategory, RequestOutcome
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "sec_discovery"
+MASTER_FIXTURE = (FIXTURE_DIR / "master.idx").read_text(encoding="utf-8")
+ACCESSION_FIXTURE = (FIXTURE_DIR / "accession-index.json").read_text(
+    encoding="utf-8"
+)
+DISCOVERY_TIMESTAMP = "2025-02-01T12:00:00Z"
+ACCESSION = "0000000001-25-000001"
+MASTER_URL = "https://example.com/master.idx"
+ACCESSION_URL = (
+    "https://example.com/Archives/edgar/data/0000000001/"
+    "000000000125000001/index.json"
+)
+
+
+def _config(**updates: object) -> DiscoveryConfig:
+    values = {
+        "start_date": date(2021, 1, 1),
+        "end_date": date(2025, 12, 31),
+        "discovery_timestamp": DISCOVERY_TIMESTAMP,
+        "issuer_cik_by_accession": {ACCESSION: "0000000001"},
+    }
+    values.update(updates)
+    return DiscoveryConfig(**values)
+
+
+def _master_input(
+    text: str = MASTER_FIXTURE,
+    *,
+    url: str = MASTER_URL,
+    source_id: str = "master-fixture",
+) -> DiscoveryInput:
+    return DiscoveryInput(
+        kind=DiscoveryInputKind.MASTER_INDEX,
+        requested_url=url,
+        retrieved_at=DISCOVERY_TIMESTAMP,
+        text=text,
+        source_id=source_id,
+    )
+
+
+def _accession_input(
+    text: str = ACCESSION_FIXTURE,
+    *,
+    url: str = ACCESSION_URL,
+    source_id: str = "accession-fixture",
+    accession_number: str | None = ACCESSION,
+    source_path: str | None = None,
+) -> DiscoveryInput:
+    return DiscoveryInput(
+        kind=DiscoveryInputKind.ACCESSION_INDEX,
+        requested_url=url,
+        retrieved_at=DISCOVERY_TIMESTAMP,
+        text=text,
+        source_id=source_id,
+        source_path=source_path,
+        accession_number=accession_number,
+    )
+
+
+def _master_text(
+    *,
+    cik: str = "0000000001",
+    form: str = "8-K",
+    filing_date: str = "2025-01-03",
+    path: str = (
+        "edgar/data/0000000001/000000000125000001/filing.htm"
+    ),
+) -> str:
+    return "\n".join(
+        (
+            "CIK|Company Name|Form Type|Date Filed|Filename",
+            "-" * 80,
+            "|".join((cik, "Synthetic Issuer", form, filing_date, path)),
+            "",
+        )
+    )
+
+
+def _index_json(*items: object, directory: str = "000000000125000001") -> str:
+    return json.dumps({"directory": {"name": directory, "item": list(items)}})
+
+
+def _codes(result) -> set[str]:
+    return {issue.code for issue in result.errors}
+
+
+def _warning_codes(result) -> set[str]:
+    return {issue.code for issue in result.warnings}
+
+
+def test_valid_discovery_and_manifest_conversion() -> None:
+    result = discover_from_inputs(
+        (_master_input(), _accession_input()),
+        _config(),
+    )
+
+    assert not result.errors
+    assert len(result.filings) == 1
+    assert result.filings[0].issuer_cik == "0000000001"
+    assert result.filings[0].candidate.filing.provenance_ids == (
+        result.requests[0].observation_id,
+        result.requests[1].observation_id,
+    )
+    assert [document.role for document in result.documents] == [
+        DocumentRole.PRIMARY,
+        DocumentRole.EXHIBIT_CANDIDATE,
+    ]
+    assert result.documents[1].source_url == (
+        "https://example.com/Archives/edgar/data/0000000001/"
+        "000000000125000001/exhibit-10.htm"
+    )
+
+    manifest, issues = discovery_to_manifest(result)
+    assert not issues
+    assert validate_sec_manifest(manifest) == []
+    assert len(manifest.exhibits) == 1
+    assert manifest.exhibits[0].document_type == "EX-10.1"
+
+
+def test_duplicate_and_conflicting_filing_metadata_are_reported() -> None:
+    duplicate = discover_from_inputs(
+        (
+            _master_input(),
+            _master_input(url="https://example.com/second-master.idx"),
+        ),
+        _config(),
+    )
+    assert "DUPLICATE_FILING" in _warning_codes(duplicate)
+
+    conflict = discover_from_inputs(
+        (
+            _master_input(),
+            _master_input(
+                text=_master_text(form="10-K"),
+                url="https://example.com/conflicting-master.idx",
+            ),
+        ),
+        _config(),
+    )
+    assert "CONFLICTING_FILING_METADATA" in _codes(conflict)
+
+
+def test_malformed_filing_and_conflicting_accession_are_structured() -> None:
+    malformed = discover_from_inputs(
+        (
+            _master_input(
+                text=_master_text(
+                    path="edgar/data/0000000001/000000000125000001/C:/bad.htm"
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert "INVALID_ARCHIVE_PATH" in _codes(malformed)
+
+    mismatch = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1"},
+                    directory="000000000125000002",
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert "ACCESSION_MISMATCH" in _codes(mismatch)
+
+
+def test_partial_accession_failure_and_missing_exhibits_are_preserved() -> None:
+    failed = DiscoveryInput(
+        kind=DiscoveryInputKind.ACCESSION_INDEX,
+        requested_url=ACCESSION_URL,
+        retrieved_at=DISCOVERY_TIMESTAMP,
+        outcome=RequestOutcome.FAILED,
+        http_status=None,
+        failure_category=FailureCategory.FILING_INDEX_UNAVAILABLE,
+        source_id="failed-accession",
+        accession_number=ACCESSION,
+    )
+    result = discover_from_inputs((_master_input(), failed), _config())
+    assert len(result.filings) == 1
+    assert "REQUEST_FAILED" in _codes(result)
+    assert result.filings[0].request_observation_ids == (
+        result.requests[0].observation_id,
+        result.requests[1].observation_id,
+    )
+    manifest, issues = discovery_to_manifest(result)
+    assert not issues
+    assert validate_sec_manifest(manifest) == []
+
+    missing = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1", "type": "8-K"}
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert "MISSING_EXHIBITS" in _warning_codes(missing)
+
+
+def test_invalid_url_and_duplicate_exhibit_filenames_are_reported() -> None:
+    invalid = discover_from_inputs(
+        (
+            DiscoveryInput(
+                kind=DiscoveryInputKind.MASTER_INDEX,
+                requested_url="https://example.com/\x00bad",
+                retrieved_at=DISCOVERY_TIMESTAMP,
+                text=MASTER_FIXTURE,
+            ),
+        ),
+        _config(),
+    )
+    assert "INVALID_REQUEST_URL" in _codes(invalid)
+
+    duplicate = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1"},
+                    {"name": "same.htm", "sequence": "2"},
+                    {"name": "same.htm", "sequence": "3"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert "DUPLICATE_EXHIBIT_FILENAME" in _warning_codes(duplicate)
+    assert len(duplicate.documents) == 3
+    assert duplicate.documents[1].occurrence.document_occurrence_id != (
+        duplicate.documents[2].occurrence.document_occurrence_id
+    )
+
+
+def test_missing_sequence_prevents_manifest_exhibit_conversion() -> None:
+    result = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1"},
+                    {"name": "exhibit.htm", "type": "EX-10.1"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    manifest, issues = discovery_to_manifest(result)
+    assert "MANIFEST_MISSING_SEQUENCE" in {issue.code for issue in issues}
+    assert len(manifest.exhibits) == 0
+
+
+def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
+    inputs = (_master_input(), _accession_input())
+    first = discover_from_inputs(inputs, _config())
+    second = discover_from_inputs(inputs, _config())
+    assert first == second
+
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(previous, (_accession_input(),), _config())
+    assert len(resumed.documents) == 2
+    assert len(resumed.filings[0].request_observation_ids) == 2
+    manifest, issues = discovery_to_manifest(resumed)
+    assert not issues
+    assert validate_sec_manifest(manifest) == []
+
+    empty_resume = resume_discovery(resumed, (), _config())
+    assert empty_resume == resumed
+
+
+def test_equivalent_request_permutations_are_deterministic() -> None:
+    first = discover_from_inputs(
+        (
+            _master_input(url="https://example.com/a"),
+            _master_input(url="https://example.com/b"),
+        ),
+        _config(),
+    )
+    second = discover_from_inputs(
+        (
+            _master_input(url="https://example.com/b"),
+            _master_input(url="https://example.com/a"),
+        ),
+        _config(),
+    )
+    assert first == second
+
+
+def test_custom_configuration_id_and_changed_configuration_resume() -> None:
+    custom = _config(configuration_id="custom-discovery")
+    result = discover_from_inputs((_master_input(),), custom)
+    assert result.configuration_id == "custom-discovery"
+    assert result.requests[0].configuration_id == "custom-discovery"
+
+    resumed = resume_discovery(
+        result,
+        (_master_input(),),
+        _config(configuration_id="changed-discovery"),
+    )
+    assert "CONFIGURATION_CHANGED" in _codes(resumed)
+    assert resumed.filings == result.filings
+
+    mismatch = discover_from_inputs(
+        (
+            replace(
+                _master_input(),
+                configuration_id="wrong-config",
+            ),
+        ),
+        custom,
+    )
+    assert "CONFIGURATION_ID_MISMATCH" in _codes(mismatch)
+
+
+def test_resume_detects_changed_master_and_accession_content() -> None:
+    master_previous = discover_from_inputs((_master_input(),), _config())
+    changed_master = resume_discovery(
+        master_previous,
+        (
+            _master_input(
+                text=_master_text().replace(
+                    "Synthetic Issuer",
+                    "Changed Issuer",
+                ),
+            ),
+        ),
+        _config(),
+    )
+    assert "CONFLICTING_COMPLETED_REQUEST" in _codes(changed_master)
+    assert changed_master.filings == master_previous.filings
+
+    previous = discover_from_inputs(
+        (_master_input(), _accession_input()),
+        _config(),
+    )
+    changed_accession = resume_discovery(
+        previous,
+        (
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1"},
+                    {"name": "changed.htm", "sequence": "2"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert "CONFLICTING_COMPLETED_REQUEST" in _codes(changed_accession)
+    assert changed_accession.documents == previous.documents
+
+
+@pytest.mark.parametrize(
+    ("metadata_change", "expected_code"),
+    [
+        ("missing", "MISSING_COMPLETED_METADATA"),
+        ("duplicate", "DUPLICATE_COMPLETED_METADATA"),
+        ("orphan", "ORPHAN_COMPLETED_METADATA"),
+        ("inconsistent", "INCONSISTENT_COMPLETED_METADATA"),
+    ],
+)
+def test_resume_rejects_unverifiable_completed_metadata(
+    metadata_change: str,
+    expected_code: str,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    metadata = previous.completed_request_metadata[0]
+    if metadata_change == "missing":
+        changed = replace(previous, completed_request_metadata=())
+    elif metadata_change == "duplicate":
+        changed = replace(
+            previous,
+            completed_request_metadata=(metadata, metadata),
+        )
+    elif metadata_change == "orphan":
+        changed = replace(
+            previous,
+            completed_request_metadata=(
+                metadata,
+                replace(metadata, observation_id="orphan-observation"),
+            ),
+        )
+    else:
+        changed = replace(
+            previous,
+            completed_request_metadata=(
+                replace(metadata, source_artifact_sha256="0" * 64),
+            ),
+        )
+    resumed = resume_discovery(changed, (), _config())
+    assert expected_code in _codes(resumed)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_code"),
+    [
+        ("attempt_number", "1", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("attempt_number", None, "INVALID_CHECKPOINT_OBSERVATION"),
+        ("outcome", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("requested_url", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("retrieved_at", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("configuration_id", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("schema_version", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+        ("parser_version", "bad", "INVALID_CHECKPOINT_OBSERVATION"),
+    ],
+)
+@pytest.mark.parametrize("pending", [(), ("pending",)])
+def test_resume_rejects_malformed_prior_observations(
+    field: str,
+    value: object,
+    expected_code: str,
+    pending: tuple[object, ...],
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    malformed = replace(previous.requests[0], **{field: value})
+    changed = replace(previous, requests=(malformed,))
+    pending_inputs = (
+        (_master_input(),)
+        if pending
+        else ()
+    )
+    resumed = resume_discovery(changed, pending_inputs, _config())
+    assert expected_code in _codes(resumed)
+
+
+def test_resume_rejects_unhashable_observation_id() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    malformed = replace(previous.requests[0], observation_id=[])
+    changed = replace(
+        previous,
+        requests=(malformed,),
+        completed_request_ids=(),
+        completed_request_metadata=(),
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "INVALID_CHECKPOINT_OBSERVATION",
+    ]
+    assert resumed.errors[0].request_observation_id is None
+
+
+@pytest.mark.parametrize("pending", [(), ("pending",)])
+def test_resume_rejects_malformed_observation_object(
+    pending: tuple[object, ...],
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    changed = replace(previous, requests=(object(),))
+    pending_inputs = (
+        (_master_input(),)
+        if pending
+        else ()
+    )
+    resumed = resume_discovery(changed, pending_inputs, _config())
+    assert "INVALID_CHECKPOINT_MEMBER" in _codes(resumed)
+
+
+def test_resume_rejects_unhashable_completed_metadata_id() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    malformed = replace(
+        previous.completed_request_metadata[0],
+        observation_id=[],
+    )
+    changed = replace(
+        previous,
+        completed_request_metadata=(malformed,),
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "INVALID_COMPLETED_METADATA",
+        "MISSING_COMPLETED_METADATA",
+    ]
+
+
+def test_resume_rejects_unhashable_completed_request_id() -> None:
+    class UnhashableString(str):
+        __hash__ = None
+
+    previous = discover_from_inputs((_master_input(),), _config())
+    malformed_id = UnhashableString(previous.completed_request_ids[0])
+    changed = replace(
+        previous,
+        completed_request_ids=(malformed_id,),
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "INVALID_CHECKPOINT_MEMBER",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("collection", "member"),
+    [
+        ("filings", object()),
+        ("documents", object()),
+        ("completed_request_ids", object()),
+        ("completed_request_metadata", object()),
+        ("warnings", object()),
+        ("errors", object()),
+    ],
+)
+def test_resume_rejects_malformed_checkpoint_collection_members(
+    collection: str,
+    member: object,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    changed = replace(previous, **{collection: (member,)})
+    resumed = resume_discovery(changed, (), _config())
+    assert "INVALID_CHECKPOINT_MEMBER" in _codes(resumed)
+
+
+@pytest.mark.parametrize(
+    ("collection", "value"),
+    [
+        ("requests", []),
+        ("filings", []),
+        ("documents", []),
+        ("completed_request_ids", []),
+        ("completed_request_metadata", []),
+        ("warnings", []),
+        ("errors", []),
+    ],
+)
+def test_resume_rejects_malformed_checkpoint_collection_types(
+    collection: str,
+    value: object,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    changed = replace(previous, **{collection: value})
+    resumed = resume_discovery(changed, (), _config())
+    assert "INVALID_CHECKPOINT_COLLECTION" in _codes(resumed)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("configuration_id", ""),
+        ("configuration_fingerprint", "bad"),
+        ("discovery_timestamp", "bad"),
+    ],
+)
+def test_resume_rejects_malformed_checkpoint_state_fields(
+    field: str,
+    value: object,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    changed = replace(previous, **{field: value})
+    resumed = resume_discovery(changed, (), _config())
+    assert "INVALID_CHECKPOINT_STATE" in _codes(resumed)
+
+
+@pytest.mark.parametrize(
+    "identity_change",
+    ["source_id", "source_path", "accession_number"],
+)
+def test_resume_rejects_inconsistent_completed_identity(
+    identity_change: str,
+) -> None:
+    previous = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                source_path=(
+                    "original-accession.json"
+                    if identity_change == "source_path"
+                    else None
+                )
+            ),
+        ),
+        _config(),
+    )
+    metadata = next(
+    item
+    for item in previous.completed_request_metadata
+    if item.kind == DiscoveryInputKind.ACCESSION_INDEX
+    )
+    changed = replace(
+    metadata,
+    **{
+        identity_change: (
+            "changed"
+            if identity_change != "accession_number"
+            else "0000000001-25-000002"
+        )
+    },
+    )
+    modified = replace(
+    previous,
+    completed_request_metadata=tuple(
+        changed if item.observation_id == metadata.observation_id else item
+        for item in previous.completed_request_metadata
+    ),
+    )
+    resumed = resume_discovery(modified, (), _config())
+    assert "INCONSISTENT_COMPLETED_METADATA" in _codes(resumed)
+
+
+def test_resume_accepts_failed_accession_with_source_identity() -> None:
+    failed = DiscoveryInput(
+        kind=DiscoveryInputKind.ACCESSION_INDEX,
+        requested_url="https://example.com/failed-index.json",
+        retrieved_at=DISCOVERY_TIMESTAMP,
+        outcome=RequestOutcome.FAILED,
+        http_status=None,
+        failure_category=FailureCategory.FILING_INDEX_UNAVAILABLE,
+        source_id="failed-accession",
+        accession_number=ACCESSION,
+    )
+    previous = discover_from_inputs(
+        (_master_input(), failed),
+        _config(),
+    )
+    resumed = resume_discovery(previous, (), _config())
+    assert "INCONSISTENT_COMPLETED_METADATA" not in _codes(resumed)
+    assert "REQUEST_FAILED" in _codes(resumed)
+
+
+def test_resume_accepts_malformed_accession_without_parsed_provenance() -> None:
+    previous = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text="{",
+                source_id="malformed-accession",
+            ),
+        ),
+        _config(),
+    )
+    resumed = resume_discovery(previous, (), _config())
+    assert "INCONSISTENT_COMPLETED_METADATA" not in _codes(resumed)
+    assert "MALFORMED_JSON" in _codes(resumed)
+
+
+def test_resume_accepts_partial_accession_provenance() -> None:
+    previous = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "filing.htm", "sequence": "1"},
+                    {"name": "bad:name.htm", "sequence": "2"},
+                ),
+                source_id="partial-accession",
+            ),
+        ),
+        _config(),
+    )
+    resumed = resume_discovery(previous, (), _config())
+    assert "INCONSISTENT_COMPLETED_METADATA" not in _codes(resumed)
+    assert "INVALID_DOCUMENT_PATH" in _codes(resumed)
+
+
+def test_resume_rejects_contradictory_source_identity() -> None:
+    previous = discover_from_inputs(
+        (_master_input(), _accession_input()),
+        _config(),
+    )
+    accession_metadata = next(
+        item
+        for item in previous.completed_request_metadata
+        if item.kind == DiscoveryInputKind.ACCESSION_INDEX
+    )
+    changed = replace(
+        accession_metadata,
+        source_id="contradictory-accession",
+    )
+    modified = replace(
+        previous,
+        completed_request_metadata=tuple(
+            changed if item.observation_id == accession_metadata.observation_id else item
+            for item in previous.completed_request_metadata
+        ),
+    )
+    resumed = resume_discovery(modified, (), _config())
+    assert "INCONSISTENT_COMPLETED_METADATA" in _codes(resumed)
+
+
+@pytest.mark.parametrize(
+    ("request_change", "expected_code"),
+    [
+        ("identical", "DUPLICATE_OBSERVATION_ID"),
+        ("series", "DUPLICATE_OBSERVATION_ID"),
+        ("url", "DUPLICATE_OBSERVATION_ID"),
+        ("outcome", "DUPLICATE_OBSERVATION_ID"),
+    ],
+)
+def test_resume_rejects_duplicate_prior_observation_ids(
+    request_change: str,
+    expected_code: str,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    original = previous.requests[0]
+    duplicate = original
+    if request_change == "series":
+        duplicate = replace(original, request_series_id="different-series")
+    elif request_change == "url":
+        duplicate = replace(original, requested_url="https://example.com/other")
+    elif request_change == "outcome":
+        duplicate = replace(
+            original,
+            outcome=RequestOutcome.FAILED,
+            http_status=None,
+            failure_category=FailureCategory.FILING_INDEX_UNAVAILABLE,
+        )
+    changed = replace(previous, requests=(original, duplicate))
+    resumed = resume_discovery(changed, (), _config())
+    assert expected_code in _codes(resumed)
+
+
+def test_duplicate_filing_forms_are_rejected() -> None:
+    result = discover_from_inputs(
+        (),
+        _config(filing_forms=("8-K", "8-K")),
+    )
+    assert "DUPLICATE_FILING_FORMS" in _codes(result)
+
+
+def test_duplicate_filing_forms_are_case_insensitive() -> None:
+    result = discover_from_inputs(
+        (),
+        _config(filing_forms=("8-K", "8-k")),
+    )
+    assert "DUPLICATE_FILING_FORMS" in _codes(result)
+
+
+def test_duplicate_filing_forms_do_not_change_valid_config_behavior() -> None:
+    valid = discover_from_inputs(
+        (),
+        _config(filing_forms=("8-K",)),
+    )
+    duplicate = discover_from_inputs(
+        (),
+        _config(filing_forms=("8-K", "8-K")),
+    )
+    assert not valid.errors
+    assert "DUPLICATE_FILING_FORMS" in _codes(duplicate)
+
+
+@pytest.mark.parametrize(
+    ("dimension", "changed"),
+    [
+        ("start_date", date(2022, 1, 1)),
+        ("end_date", date(2024, 12, 31)),
+        ("filing_forms", ("10-K",)),
+        ("schema_version", "0.3.4"),
+        ("configuration_id", "changed-config"),
+        ("discovery_timestamp", "2025-02-02T12:00:00Z"),
+        ("issuer_cik_by_accession", {}),
+    ],
+)
+def test_resume_rejects_each_changed_configuration_dimension(
+    dimension: str,
+    changed: object,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(
+        previous,
+        (),
+        _config(**{dimension: changed}),
+    )
+    assert "CONFIGURATION_CHANGED" in _codes(resumed)
+
+
+def test_request_observation_ids_are_configuration_safe() -> None:
+    config_a = _config(configuration_id="config-a")
+    config_b = _config(configuration_id="config-b")
+    request = replace(
+        _master_input(),
+        request_series_id="explicit-series",
+    )
+    first = discover_from_inputs((request,), config_a)
+    repeated = discover_from_inputs((request,), config_a)
+    other_config = discover_from_inputs((request,), config_b)
+
+    assert first.requests[0].observation_id == repeated.requests[0].observation_id
+    assert first.requests[0].observation_id != other_config.requests[0].observation_id
+
+
+def test_resume_rejects_backwards_retry_timestamp() -> None:
+    previous = discover_from_inputs(
+        (
+            replace(
+                _master_input(),
+                attempt_number=1,
+                retrieved_at="2025-02-01T12:00:00Z",
+            ),
+        ),
+        _config(),
+    )
+    resumed = resume_discovery(
+        previous,
+        (
+            replace(
+                _master_input(),
+                attempt_number=2,
+                retrieved_at="2025-01-01T12:00:00Z",
+            ),
+        ),
+        _config(),
+    )
+    assert "INVALID_REQUEST_SERIES" in _codes(resumed)
+    manifest, issues = discovery_to_manifest(resumed)
+    assert "MANIFEST_VALIDATION_FAILED" in {issue.code for issue in issues}
+    assert validate_sec_manifest(manifest)
+
+
+def test_resume_accepts_valid_continuous_retry_series() -> None:
+    previous = discover_from_inputs(
+        (
+            replace(
+                _master_input(),
+                attempt_number=1,
+                retrieved_at="2025-01-01T12:00:00Z",
+            ),
+        ),
+        _config(),
+    )
+    resumed = resume_discovery(
+        previous,
+        (
+            replace(
+                _master_input(),
+                attempt_number=2,
+                retrieved_at="2025-02-01T12:00:00Z",
+            ),
+        ),
+        _config(),
+    )
+    assert "INVALID_REQUEST_SERIES" not in _codes(resumed)
+    assert [request.attempt_number for request in resumed.requests] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", " ", "\t", 1, None],
+)
+def test_whitespace_and_non_string_configuration_ids_are_rejected(
+    invalid: object,
+) -> None:
+    config = _config(configuration_id=invalid)
+    result = discover_from_inputs((), config)
+    assert "INVALID_CONFIGURATION_ID" in _codes(result)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", " ", "\t", 1, None],
+)
+def test_whitespace_and_non_string_schema_versions_are_rejected(
+    invalid: object,
+) -> None:
+    config = _config(schema_version=invalid)
+    result = discover_from_inputs((), config)
+    assert "INVALID_SCHEMA_VERSION" in _codes(result)
+
+
+def test_resume_applies_filing_identity_rules_across_checkpoints() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+
+    duplicate = resume_discovery(
+        previous,
+        (_master_input(url="https://example.com/second-master.idx"),),
+        _config(),
+    )
+    assert "DUPLICATE_FILING" in _warning_codes(duplicate)
+    assert len(duplicate.filings) == 2
+
+    company_conflict = resume_discovery(
+        previous,
+        (
+            _master_input(
+                text=_master_text().replace(
+                    "Synthetic Issuer",
+                    "Conflicting Issuer",
+                ),
+                url="https://example.com/conflicting-master.idx",
+            ),
+        ),
+        _config(),
+    )
+    assert "CONFLICTING_FILING_METADATA" in _codes(company_conflict)
+
+    for changed_text in (
+        _master_text(form="10-K"),
+        _master_text(filing_date="2025-01-04"),
+    ):
+        conflict = resume_discovery(
+            previous,
+            (
+                _master_input(
+                    text=changed_text,
+                    url="https://example.com/conflicting-master.idx",
+                ),
+            ),
+            _config(),
+        )
+        assert "CONFLICTING_FILING_METADATA" in _codes(conflict)
+
+
+def test_repeated_resume_operations_are_stable() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    first = resume_discovery(previous, (_master_input(),), _config())
+    second = resume_discovery(first, (_master_input(),), _config())
+    assert first == second == previous
+
+    repeated_input = discover_from_inputs(
+        (_master_input(), _master_input()),
+        _config(),
+    )
+    assert "DUPLICATE_REQUEST_ATTEMPT" in _codes(repeated_input)
+    assert len(repeated_input.filings) == 1
+
+
+def test_malformed_configuration_types_return_structured_errors() -> None:
+    invalid_configs = (
+        (
+            DiscoveryConfig(
+                start_date="2021-01-01",
+                end_date=date(2025, 12, 31),
+                discovery_timestamp=DISCOVERY_TIMESTAMP,
+            ),
+            "INVALID_DATE_TYPE",
+        ),
+        (
+            DiscoveryConfig(
+                start_date=date(2025, 1, 1),
+                end_date=date(2021, 1, 1),
+                discovery_timestamp=DISCOVERY_TIMESTAMP,
+            ),
+            "INVALID_DATE_RANGE",
+        ),
+        (
+            DiscoveryConfig(
+                start_date=date(2021, 1, 1),
+                end_date=date(2025, 12, 31),
+                discovery_timestamp=DISCOVERY_TIMESTAMP,
+                filing_forms=["8-K"],
+            ),
+            "INVALID_FILING_FORMS",
+        ),
+        (
+            DiscoveryConfig(
+                start_date=date(2021, 1, 1),
+                end_date=date(2025, 12, 31),
+                discovery_timestamp=DISCOVERY_TIMESTAMP,
+                filing_forms=("8-K", 1),
+            ),
+            "INVALID_FILING_FORMS",
+        ),
+        (
+            DiscoveryConfig(
+                start_date=date(2021, 1, 1),
+                end_date=date(2025, 12, 31),
+                discovery_timestamp=DISCOVERY_TIMESTAMP,
+                issuer_cik_by_accession=[],
+            ),
+            "INVALID_ISSUER_MAPPING",
+        ),
+    )
+
+    for config, expected_code in invalid_configs:
+        result = discover_from_inputs((_master_input(),), config)
+        assert expected_code in _codes(result)
+        assert not result.filings
+
+
+def test_resume_configuration_failure_preserves_previous_errors() -> None:
+    malformed = discover_from_inputs((_master_input(text="{"),), _config())
+    preserved = malformed.errors[0]
+    previous = replace(malformed, errors=(preserved,))
+
+    resumed = resume_discovery(
+        previous,
+        (),
+        _config(start_date="2021-01-01"),
+    )
+
+    assert [issue.code for issue in resumed.errors] == [
+        "DATA_BEFORE_HEADER",
+        "INVALID_DATE_TYPE",
+    ]
+    assert resumed.errors[0] == preserved
+    assert resumed.errors[0].message == preserved.message
+    assert resumed.errors[0].location == preserved.location
+
+
+def test_resume_checkpoint_failure_preserves_previous_errors() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    malformed = discover_from_inputs((_master_input(text="{"),), _config())
+    preserved = malformed.errors[0]
+    changed = replace(
+        previous,
+        errors=(preserved,),
+        configuration_fingerprint="bad",
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "DATA_BEFORE_HEADER",
+        "INVALID_CHECKPOINT_STATE",
+    ]
+    assert resumed.errors[0] == preserved
+    assert resumed.errors[0].message == preserved.message
+    assert resumed.errors[0].location == preserved.location
+
+
+@pytest.mark.parametrize(
+    ("config", "checkpoint_change", "expected_code"),
+    [
+        (
+            _config(start_date="2021-01-01"),
+            {},
+            "INVALID_DATE_TYPE",
+        ),
+        (
+            _config(),
+            {"configuration_fingerprint": "bad"},
+            "INVALID_CHECKPOINT_MEMBER",
+        ),
+    ],
+)
+def test_resume_preserves_valid_errors_among_malformed_entries(
+    config: DiscoveryConfig,
+    checkpoint_change: dict[str, object],
+    expected_code: str,
+) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    preserved = discover_from_inputs(
+        (_master_input(text="{"),),
+        _config(),
+    ).errors[0]
+    changed = replace(
+        previous,
+        errors=(preserved, object()),
+        **checkpoint_change,
+    )
+
+    resumed = resume_discovery(changed, (), config)
+
+    assert [issue.code for issue in resumed.errors] == [
+        "DATA_BEFORE_HEADER",
+        expected_code,
+    ]
+    assert resumed.errors[0] == preserved
+
+
+@pytest.mark.parametrize(
+    ("cik", "expected_code"),
+    [
+        ("0000000000", "INVALID_ISSUER_CIK"),
+        ("bad", "INVALID_ISSUER_CIK"),
+        ("1", "INVALID_ISSUER_CIK"),
+        ("0000000001", None),
+    ],
+)
+def test_explicit_issuer_cik_validation(
+    cik: str,
+    expected_code: str | None,
+) -> None:
+    config = _config(issuer_cik_by_accession={ACCESSION: cik})
+    result = discover_from_inputs((_master_input(),), config)
+    if expected_code is None:
+        assert not result.errors
+        assert result.filings[0].issuer_cik == cik
+    else:
+        assert expected_code in _codes(result)
+        assert not result.filings
+
+
+def test_malformed_issuer_mapping_key_is_structured() -> None:
+    result = discover_from_inputs(
+        (_master_input(),),
+        _config(issuer_cik_by_accession={"bad": "0000000001"}),
+    )
+    assert "INVALID_ISSUER_MAPPING" in _codes(result)
+    assert not result.filings
+
+
+def test_successful_accession_requests_attach_provenance_before_parsing() -> None:
+    for text, expected_code, expected_kind in (
+        ("{", "MALFORMED_JSON", "error"),
+        (_index_json(), "MISSING_EXHIBITS", "warning"),
+        (
+            _index_json(
+                {"name": "filing.htm", "sequence": "1"},
+                {"name": "bad:name.htm", "sequence": "2"},
+            ),
+            "INVALID_DOCUMENT_PATH",
+            "error",
+        ),
+    ):
+        result = discover_from_inputs(
+            (_master_input(), _accession_input(text=text)),
+            _config(),
+        )
+        if expected_kind == "error":
+            assert expected_code in _codes(result)
+        else:
+            assert expected_code in _warning_codes(result)
+        assert result.filings[0].request_observation_ids == (
+            result.requests[0].observation_id,
+            result.requests[1].observation_id,
+        )
+        assert result.filings[0].candidate.filing.provenance_ids == (
+            result.requests[0].observation_id,
+            result.requests[1].observation_id,
+        )
+
+
+def test_primary_document_requires_exact_relative_path() -> None:
+    nested = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "subdir/filing.htm", "sequence": "1"},
+                    {"name": "filing.htm", "sequence": "2"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert [document.role for document in nested.documents] == [
+        DocumentRole.EXHIBIT_CANDIDATE,
+        DocumentRole.PRIMARY,
+    ]
+
+    missing = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "other.htm", "sequence": "1"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    assert missing.documents[0].role == DocumentRole.EXHIBIT_CANDIDATE
+    assert "MISSING_PRIMARY_DOCUMENT" in _warning_codes(missing)
+
+
+def test_manifest_serialization_is_deterministic_and_structured() -> None:
+    row_one = "|".join(
+        (
+            "0000000001",
+            "Synthetic Issuer",
+            "8-K",
+            "2025-01-03",
+            "edgar/data/0000000001/000000000125000001/filing.htm",
+        )
+    )
+    row_two = "|".join(
+        (
+            "0000000002",
+            "Second Issuer",
+            "8-K",
+            "2025-01-04",
+            "edgar/data/0000000002/000000000225000002/filing.htm",
+        )
+    )
+    master = "\n".join(
+        (
+            "CIK|Company Name|Form Type|Date Filed|Filename",
+            "-" * 80,
+            row_one,
+            row_two,
+            "",
+        )
+    )
+    result = discover_from_inputs(
+        (
+            _master_input(text=master, url="https://example.com/master-one"),
+            _master_input(
+                text=master,
+                url="https://example.com/master-two",
+                source_id="master-two",
+            ),
+        ),
+        _config(),
+    )
+    manifest, issues = discovery_to_manifest(result)
+    assert not issues
+
+    reordered = replace(
+        manifest,
+        registrants=tuple(reversed(manifest.registrants)),
+        filings=tuple(reversed(manifest.filings)),
+        request_observations=tuple(reversed(manifest.request_observations)),
+    )
+    serialized = manifest_to_json(manifest)
+    reordered_serialized = manifest_to_json(reordered)
+    assert serialized == reordered_serialized
+
+    payload = json.loads(serialized)
+    assert set(payload) == {
+        "schema_version",
+        "issuers",
+        "registrants",
+        "submitting_entities",
+        "filings",
+        "exhibits",
+        "parties",
+        "agreement_families",
+        "content_versions",
+        "relationships",
+        "content_equivalences",
+        "request_observations",
+        "status_observations",
+        "screening_records",
+    }
+    assert [
+        filing["accession_number"] for filing in payload["filings"]
+    ] == [
+        "0000000001-25-000001",
+        "0000000002-25-000002",
+    ]

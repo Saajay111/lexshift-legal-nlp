@@ -1,0 +1,7 @@
+Description: Master Index of EDGAR Dissemination Feed
+Last Data Received: 20250103
+Comments: synthetic fixture; no SEC data
+CIK|Company Name|Form Type|Date Filed|Filename
+--------------------------------------------------------------------------------
+0000000001|ALPHA SYNTHETIC CORP|8-K|2025-01-03|edgar/data/0000000001/000000000125000001/alpha-8k.htm
+0000000042|BETA SYNTHETIC LLC|10-K|2024-12-31|/Archives/edgar/data/0000000042/000000004224000007/beta-10k.htm
