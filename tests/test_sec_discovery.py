@@ -293,6 +293,36 @@ def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
     assert empty_resume == resumed
 
 
+def test_resume_classifies_documents_against_checkpoint_filings() -> None:
+    fresh = discover_from_inputs((_master_input(), _accession_input()), _config())
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(previous, (_accession_input(),), _config())
+
+    assert [document.role for document in resumed.documents] == [
+        DocumentRole.PRIMARY,
+        DocumentRole.EXHIBIT_CANDIDATE,
+    ]
+    assert "ORPHAN_ACCESSION_INDEX" not in _codes(resumed)
+    assert "MISSING_PRIMARY_DOCUMENT" not in _warning_codes(resumed)
+    assert resumed == fresh
+    assert discovery_to_manifest(resumed) == discovery_to_manifest(fresh)
+
+
+def test_resume_still_reports_accession_index_without_any_filing() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    orphan = _accession_input(
+        text=_index_json(
+            {"name": "filing.htm", "sequence": "1"},
+            directory="000000000125000002",
+        ),
+        url="https://example.com/orphan/index.json",
+        accession_number="0000000001-25-000002",
+    )
+    resumed = resume_discovery(previous, (orphan,), _config())
+    assert "ORPHAN_ACCESSION_INDEX" in _codes(resumed)
+    assert len(resumed.filings) == 1
+
+
 def test_equivalent_request_permutations_are_deterministic() -> None:
     first = discover_from_inputs(
         (

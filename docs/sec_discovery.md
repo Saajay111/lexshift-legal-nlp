@@ -137,7 +137,9 @@ provenance remains an integrity error.
 
 `resume_discovery` accepts a prior checkpoint and pending inputs. It skips
 completed request attempts, detects conflicting retry metadata, and attaches
-new accession request provenance to existing filing candidates.
+new accession request provenance to existing filing candidates. Pending
+accession inventories are matched and classified against the checkpoint's
+filings as well as newly discovered ones.
 
 For a completed attempt supplied again, resume compares the prior completed
 request metadata with the new input. This includes the exact source-text

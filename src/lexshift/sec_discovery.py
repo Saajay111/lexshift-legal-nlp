@@ -1103,8 +1103,13 @@ def discover_from_inputs(
     completed_request_ids: tuple[str, ...] = (),
     completed_request_metadata: tuple[CompletedRequestMetadata, ...] = (),
     validate_request_series: bool = True,
+    known_filings: tuple[DiscoveredFiling, ...] = (),
 ) -> DiscoveryResult:
-    """Process explicit synthetic request outcomes without network access."""
+    """Process explicit synthetic request outcomes without network access.
+
+    ``known_filings`` are previously discovered filings used only to match and
+    classify accession inventories; they are not repeated in the result.
+    """
     errors = list(_config_issues(config))
     warnings: list[DiscoveryIssue] = []
     requests: list[RequestObservation] = []
@@ -1155,6 +1160,10 @@ def discover_from_inputs(
 
     filings: list[DiscoveredFiling] = []
     filings_by_accession: dict[str, list[DiscoveredFiling]] = {}
+    for known in known_filings:
+        filings_by_accession.setdefault(
+            known.candidate.filing.accession_number, []
+        ).append(known)
     master_inputs = [
         (index, item)
         for index, item in enumerate(inputs)
@@ -1486,6 +1495,7 @@ def resume_discovery(
         completed_request_ids=previous.completed_request_ids,
         completed_request_metadata=previous.completed_request_metadata,
         validate_request_series=False,
+        known_filings=previous.filings,
     )
     requests_by_id = {
         request.observation_id: request for request in previous.requests
