@@ -10,6 +10,8 @@ from lexshift.sec_discovery import (
     DiscoveryInput,
     DiscoveryInputKind,
     DocumentRole,
+    FilingReason,
+    ReasonCount,
     discover_from_inputs,
     discovery_to_manifest,
     resume_discovery,
@@ -157,6 +159,198 @@ def test_duplicate_and_conflicting_filing_metadata_are_reported() -> None:
         _config(),
     )
     assert "CONFLICTING_FILING_METADATA" in _codes(conflict)
+
+
+def _rows_input(*rows: str, url: str = MASTER_URL) -> DiscoveryInput:
+    header = "CIK|Company Name|Form Type|Date Filed|Filename"
+    return _master_input(text="\n".join((header, *rows, "")), url=url)
+
+
+def _row(
+    cik: str = "1",
+    name: str = "A Co",
+    form: str = "8-K",
+    filed: str = "2025-01-03",
+    accession: str = ACCESSION,
+) -> str:
+    return f"{cik}|{name}|{form}|{filed}|edgar/data/{cik}/{accession}.txt"
+
+
+def test_one_filing_under_several_ciks_keeps_rows_and_every_registrant() -> None:
+    rows = (_row(cik="22", name="B Co"), _row(cik="3", name="A Co"))
+    result = discover_from_inputs((_rows_input(*rows),), _config())
+
+    assert result.errors == ()
+    assert result.warnings == ()
+    assert result.held_filings == ()
+    assert {item.candidate.raw_row for item in result.filings} == set(rows)
+
+    manifest, issues = discovery_to_manifest(result)
+    assert issues == ()
+    assert len(manifest.filings) == 1
+    names = {item.registrant_id: item.name for item in manifest.registrants}
+    assert [names[value] for value in manifest.filings[0].registrant_ids] == ["A Co", "B Co"]
+
+
+def test_real_quarterly_sample_joins_the_filing_listed_under_two_ciks() -> None:
+    text = (Path(__file__).parent / "fixtures" / "sec_real" / "master.idx").read_text(
+        encoding="utf-8"
+    )
+    config = _config(
+        start_date=date(1993, 10, 1),
+        end_date=date(1993, 12, 31),
+        filing_forms=("10-k", "10-k/a", "10-q", "8-k", "sc 13d/a"),
+        issuer_cik_by_accession={},
+    )
+    result = discover_from_inputs((_master_input(text=text),), config)
+    manifest, issues = discovery_to_manifest(result)
+
+    assert result.errors == ()
+    assert result.held_filings == ()
+    assert issues == ()
+    assert len(result.filings) == 14
+    assert len(manifest.filings) == 13
+    shared = [item for item in manifest.filings if len(item.registrant_ids) > 1]
+    ciks = {item.registrant_id: item.cik for item in manifest.registrants}
+    assert [item.accession_number for item in shared] == ["0001021408-01-503754"]
+    assert [ciks[value] for value in shared[0].registrant_ids] == ["895421", "909465"]
+    # CIK 60512 filed three times but is one registrant.
+    assert list(ciks.values()).count("60512") == 1
+    assert result.counts_by_reason == (
+        ReasonCount(FilingReason.OUT_OF_SCOPE_FORM, "row", 6),
+    )
+
+
+def test_company_with_several_filings_is_one_registrant_with_its_latest_name() -> None:
+    rows = (
+        _row(name="New Co", filed="2025-03-01", accession="0000000001-25-000001"),
+        _row(name="Old Co", filed="2025-01-01", accession="0000000001-25-000002"),
+        _row(cik="0000000001", name="Old Co", filed="2025-02-01",
+             accession="0000000001-25-000003"),
+    )
+    for ordered in (rows, rows[::-1]):
+        result = discover_from_inputs((_rows_input(*ordered),), _config())
+        assert result.errors == ()
+        renamed = [i for i in result.warnings if i.code == "REGISTRANT_NAME_CHANGED"]
+        assert len(renamed) == 1
+        assert "0000000001" in renamed[0].message
+
+        manifest, issues = discovery_to_manifest(result)
+        assert issues == ()
+        assert [item.name for item in manifest.registrants] == ["New Co"]
+        assert len(manifest.filings) == 3
+
+
+@pytest.mark.parametrize(
+    ("second_row", "reasons"),
+    [
+        (_row(cik="2", form="10-K"), (FilingReason.FORM_TYPE_CONFLICT,)),
+        (_row(cik="2", filed="2025-01-04"), (FilingReason.FILING_DATE_CONFLICT,)),
+        (_row(name="Other Co"), (FilingReason.COMPANY_NAME_CONFLICT,)),
+        (
+            _row().replace("edgar/data/1/", "edgar/data/7/"),
+            (FilingReason.ARCHIVE_PATH_CONFLICT,),
+        ),
+        # The second row is out of scope, but it still contradicts the first.
+        (_row(cik="2", form="SC 13D/A"), (FilingReason.FORM_TYPE_CONFLICT,)),
+        (_row(cik="2", filed="2019-01-03"), (FilingReason.FILING_DATE_CONFLICT,)),
+        (
+            _row(form="10-K", filed="2025-01-04"),
+            (FilingReason.FILING_DATE_CONFLICT, FilingReason.FORM_TYPE_CONFLICT),
+        ),
+    ],
+)
+def test_contradictory_rows_hold_the_filing_back_with_reasons(
+    second_row: str, reasons: tuple[FilingReason, ...]
+) -> None:
+    kept = _row(cik="5", name="Kept Co", accession="0000000005-25-000009")
+    result = discover_from_inputs(
+        (_rows_input(_row(), second_row, kept), _accession_input()), _config()
+    )
+
+    assert [(item.accession_number, item.reasons) for item in result.held_filings] == [
+        (ACCESSION, reasons)
+    ]
+    conflicts = [i for i in result.errors if i.code == "CONFLICTING_FILING_METADATA"]
+    assert len(conflicts) == 1
+    assert all(reason in conflicts[0].message for reason in reasons)
+    # Nothing disappears: both rows and the listed documents are still in the result.
+    all_rows = {item.candidate.raw_row for item in result.filings}
+    assert len(all_rows) + len(result.out_of_scope_rows) == 3
+    assert len(result.documents) == 2
+    held_counts = {item.reason: item.count for item in result.counts_by_reason
+                   if item.unit == "filing"}
+    assert held_counts == dict.fromkeys(reasons, 1)
+
+    manifest, issues = discovery_to_manifest(result)
+    assert [item.accession_number for item in manifest.filings] == ["0000000005-25-000009"]
+    assert [item.name for item in manifest.registrants] == ["Kept Co"]
+    assert manifest.exhibits == ()
+    assert {issue.code for issue in issues} == {
+        "MANIFEST_CONFLICTING_FILING",
+        "MANIFEST_EXHIBIT_FILING_HELD",
+    }
+
+
+def test_out_of_scope_rows_are_kept_and_counted_by_reason() -> None:
+    result = discover_from_inputs(
+        (
+            _rows_input(
+                _row(),
+                _row(accession="0000000001-20-000001", filed="2020-12-31"),
+                _row(accession="0000000001-25-000002", form="4"),
+                _row(accession="0000000001-25-000003", form="4"),
+            ),
+        ),
+        _config(),
+    )
+
+    assert len(result.filings) == 1
+    assert [(row.accession_number, row.reason) for row in result.out_of_scope_rows] == [
+        ("0000000001-20-000001", FilingReason.OUT_OF_SCOPE_DATE),
+        ("0000000001-25-000002", FilingReason.OUT_OF_SCOPE_FORM),
+        ("0000000001-25-000003", FilingReason.OUT_OF_SCOPE_FORM),
+    ]
+    assert result.held_filings == ()
+    assert result.counts_by_reason == (
+        ReasonCount(FilingReason.OUT_OF_SCOPE_DATE, "row", 1),
+        ReasonCount(FilingReason.OUT_OF_SCOPE_FORM, "row", 2),
+    )
+
+
+def test_resume_gives_the_same_filings_reasons_and_counts_as_one_run() -> None:
+    first = _rows_input(
+        _row(), _row(cik="9", name="Old", accession="0000000009-25-000001"),
+        _row(accession="0000000001-25-000004", form="4"),
+    )
+    second = _rows_input(
+        _row(cik="2", form="SC 13D/A"),
+        _row(cik="9", name="New", filed="2025-02-01", accession="0000000009-25-000002"),
+        url="https://example.com/second.idx",
+    )
+    fresh = discover_from_inputs((first, second), _config())
+    resumed = resume_discovery(
+        discover_from_inputs((first,), _config()), (second,), _config()
+    )
+
+    assert resumed == fresh
+    assert len(resumed.held_filings) == 1
+    assert resumed.counts_by_reason == fresh.counts_by_reason
+    assert discovery_to_manifest(resumed) == discovery_to_manifest(fresh)
+    assert resume_discovery(resumed, (), _config()) == resumed
+
+
+@pytest.mark.parametrize("value", [[], (object(),)])
+def test_resume_rejects_malformed_out_of_scope_rows(value: object) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(
+        replace(previous, out_of_scope_rows=value), (), _config()
+    )
+    assert _codes(resumed) <= {
+        "INVALID_CHECKPOINT_COLLECTION",
+        "INVALID_CHECKPOINT_MEMBER",
+    }
+    assert resumed.errors
 
 
 def test_malformed_filing_and_conflicting_accession_are_structured() -> None:

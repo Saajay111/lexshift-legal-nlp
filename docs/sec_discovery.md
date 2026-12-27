@@ -60,10 +60,31 @@ inputs. It reuses `parse_global_master_index` and preserves its parsing errors,
 warnings, source artifact digest, raw fields, row location, and candidate IDs.
 
 Candidates are filtered by the configured inclusive date range and form tuple.
-Out-of-range records are retained only as warnings; they are not silently
-removed from the source parser's output. Duplicate accessions with identical
-metadata produce a duplicate warning. Conflicting metadata produces a
-structured error while preserving both source occurrences.
+Each valid row outside them produces a warning and stays in
+`DiscoveryResult.out_of_scope_rows` with a reason: `OUT_OF_SCOPE_DATE` or
+`OUT_OF_SCOPE_FORM`. A row that fails both tests has the date reason.
+
+A filing is listed once under each of its CIKs. `DiscoveryResult.filings` keeps one
+entry per source row. The rows of one accession must agree, and rows that are out
+of scope are compared too. If they disagree, the filing is held back:
+
+| Reason | Rows of one accession differ in |
+|---|---|
+| `FORM_TYPE_CONFLICT` | form type |
+| `FILING_DATE_CONFLICT` | filing date |
+| `COMPANY_NAME_CONFLICT` | company name, for the same CIK |
+| `ARCHIVE_PATH_CONFLICT` | archive path CIK, for the same CIK |
+
+A held-back filing keeps its rows and documents in the result, is listed in
+`held_filings` with every reason, and produces one `CONFLICTING_FILING_METADATA`
+error. It does not reach the manifest. Which company is the filer or the subject
+is not inferred. Identical rows for the same CIK produce a duplicate warning.
+
+`counts_by_reason` counts out-of-scope rows (`unit="row"`) and held-back filings
+(`unit="filing"`). It counts source rows, so a row that appears in both a daily and
+a quarterly index counts twice. A filing with several reasons counts once under
+each. Rows that the parser rejects are not in these counts; each one remains as a
+parser error with its raw text.
 
 The source CIK remains a filing registrant CIK. `issuer_cik` is populated only
 from an explicit `issuer_cik_by_accession` mapping. The discovery engine does
@@ -109,6 +130,7 @@ when the active configuration fingerprint differs.
 `DiscoveryResult` is an immutable checkpoint containing:
 
 - discovered filing candidates;
+- out-of-scope rows with their reasons;
 - document occurrences;
 - request observations;
 - structured errors and warnings;
@@ -154,9 +176,8 @@ Duplicate prior observation IDs are rejected before dictionaries are
 constructed, even if request-series IDs, URLs, or outcomes differ.
 
 Resume validates filing identity across the combined prior and pending result,
-using the same duplicate/conflict rules as a fresh discovery run. Identical
-metadata for the same accession is a duplicate warning; changed company name,
-date, form, CIK, or path metadata is a structured conflict.
+using the same duplicate and conflict rules as a fresh discovery run. Identity
+issues are recalculated from all rows, so repeated resumes do not repeat them.
 
 Resume also combines prior and pending observations before validating request
 series invariants. Backwards timestamps, duplicate attempts, and noncontiguous
@@ -167,13 +188,17 @@ attempt numbers return structured discovery errors immediately.
 `discovery_to_manifest` creates a manifest-compatible subset:
 
 - filings retain master and accession request provenance;
-- registrants remain separate;
+- the rows of one accession become one filing with every registrant attached;
+- each CIK becomes one registrant, with the company name from its latest filing.
+  A `REGISTRANT_NAME_CHANGED` warning reports CIKs with several names;
 - valid exhibit candidates become `ExhibitOccurrence` records;
 - a type that does not start with `EX-` prevents exhibit conversion with a
   `MANIFEST_NOT_AN_EXHIBIT` issue;
 - missing sequences or invalid source URLs prevent exhibit conversion with a
   structured issue;
-- orphan exhibits and conflicting filing metadata are not silently emitted;
+- held-back filings and their exhibits are not converted, and are reported as
+  `MANIFEST_CONFLICTING_FILING` and `MANIFEST_EXHIBIT_FILING_HELD`;
+- orphan exhibits are not silently emitted;
 - `validate_sec_manifest` is run before conversion succeeds.
 
 The conversion does not invent a sequence, source URL, issuer link, content

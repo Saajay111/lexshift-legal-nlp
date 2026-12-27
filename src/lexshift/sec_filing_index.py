@@ -427,7 +427,7 @@ def parse_global_master_index(
         return MasterIndexParseResult((), tuple(errors), tuple(warnings))
 
     seen_rows: dict[tuple[str, ...], int] = {}
-    seen_accessions: dict[str, int] = {}
+    seen_accessions: dict[tuple[str, str], int] = {}
     header_seen = False
 
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
@@ -583,13 +583,16 @@ def parse_global_master_index(
                     raw_line,
                 )
             )
-        if archive_path.accession_number in seen_accessions:
+        # One filing is listed once under each of its CIKs, so only a repeat under
+        # the same CIK is a duplicate.
+        accession_key = (archive_path.accession_number, _canonical_cik(cik))
+        if accession_key in seen_accessions:
             errors.append(
                 _issue(
                     "DUPLICATE_ACCESSION",
                     (
-                        "accession also appears on line "
-                        f"{seen_accessions[archive_path.accession_number]}; "
+                        "accession also appears for this CIK on line "
+                        f"{seen_accessions[accession_key]}; "
                         "both filing rows are retained."
                     ),
                     source_id,
@@ -599,7 +602,7 @@ def parse_global_master_index(
                 )
             )
         else:
-            seen_accessions[archive_path.accession_number] = line_number
+            seen_accessions[accession_key] = line_number
 
         registrant = FilingRegistrant(
             registrant_id=_stable_id("registrant-cik", _canonical_cik(cik)),

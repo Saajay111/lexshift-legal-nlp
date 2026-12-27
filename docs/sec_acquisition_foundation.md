@@ -9,8 +9,8 @@ identification. `FakeTransport` is deterministic and cannot contact a network.
 
 `SelectedArtifact` identifies one explicitly selected discovery source
 occurrence. Its occurrence ID remains distinct from a content-addressed
-`AcquiredArtifact.artifact_id` (`sha256:<digest>`). Discovery records and the
-v0.4.4 schema are unchanged. Manifest validation checks references represented
+`AcquiredArtifact.artifact_id` (`sha256:<digest>`). Discovery records keep
+their own schema version. Manifest validation checks references represented
 inside an acquisition manifest. The Phase 2A selection layer, described below,
 checks that a selection matches its external discovery manifest.
 

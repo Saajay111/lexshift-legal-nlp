@@ -337,12 +337,7 @@ def test_real_master_index_samples_keep_every_row(
         record.filing.filing_date,
         record.filing.accession_number,
     ) == first
-    assert not {
-        "DATA_BEFORE_HEADER",
-        "MISSING_HEADER",
-        "INVALID_ARCHIVE_PATH",
-        "INVALID_FILING_DATE",
-    } & _error_codes(result)
+    assert result.errors == ()
     assert {issue.code for issue in result.warnings} <= {"UNEXPECTED_FORM_TYPE"}
     assert all(validate_filing(record.filing) == [] for record in result.records)
 
@@ -424,6 +419,31 @@ def test_repeated_filing_accessions_remain_distinct_candidates() -> None:
     assert result.records[0].filing.accession_number == result.records[1].filing.accession_number
     assert result.records[0].candidate_id != result.records[1].candidate_id
     assert "DUPLICATE_ACCESSION" in _error_codes(result)
+
+
+def test_one_accession_under_several_ciks_is_not_a_duplicate() -> None:
+    result = parse_global_master_index(
+        _master_text(
+            _master_row(cik="1", path="edgar/data/1/0000000009-25-000001.txt"),
+            _master_row(cik="2", path="edgar/data/2/0000000009-25-000001.txt"),
+        ),
+        source_id="several-ciks",
+    )
+
+    assert result.errors == ()
+    assert [record.registrant.cik for record in result.records] == ["1", "2"]
+
+
+def test_padded_cik_does_not_hide_a_duplicate_accession() -> None:
+    result = parse_global_master_index(
+        _master_text(
+            _master_row(cik="1"),
+            _master_row(cik="0000000001"),
+        ),
+        source_id="padded-duplicate",
+    )
+
+    assert [issue.code for issue in result.errors] == ["DUPLICATE_ACCESSION"]
 
 
 def test_master_candidate_ids_are_deterministic_for_identical_input() -> None:

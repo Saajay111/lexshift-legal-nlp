@@ -23,6 +23,7 @@ from lexshift.sec_manifest import SecManifest, validate_sec_manifest
 from lexshift.sec_schema import (
     ExhibitOccurrence,
     FailureCategory,
+    Filing,
     FilingRegistrant,
     RequestObservation,
     RequestOutcome,
@@ -33,7 +34,7 @@ from lexshift.sec_schema import (
 )
 
 DISCOVERY_PARSER_VERSION = "0.5.0"
-DISCOVERY_SCHEMA_VERSION = "0.3.3"
+DISCOVERY_SCHEMA_VERSION = "0.4.0"
 DEFAULT_CONFIGURATION_ID = "lexshift-sec-discovery-v0.4"
 DEFAULT_FILING_FORM_CANDIDATES = frozenset(
     {
@@ -68,6 +69,17 @@ class DiscoveryInputKind(StrEnum):
 class DocumentRole(StrEnum):
     PRIMARY = "primary"
     EXHIBIT_CANDIDATE = "exhibit_candidate"
+
+
+class FilingReason(StrEnum):
+    """Why a master-index row or a filing is not used downstream."""
+
+    OUT_OF_SCOPE_DATE = "OUT_OF_SCOPE_DATE"
+    OUT_OF_SCOPE_FORM = "OUT_OF_SCOPE_FORM"
+    ARCHIVE_PATH_CONFLICT = "ARCHIVE_PATH_CONFLICT"
+    COMPANY_NAME_CONFLICT = "COMPANY_NAME_CONFLICT"
+    FILING_DATE_CONFLICT = "FILING_DATE_CONFLICT"
+    FORM_TYPE_CONFLICT = "FORM_TYPE_CONFLICT"
 
 
 @dataclass(frozen=True)
@@ -127,6 +139,38 @@ class DiscoveredDocument:
 
 
 @dataclass(frozen=True)
+class OutOfScopeRow:
+    """A valid master-index row outside the configured dates or forms."""
+
+    accession_number: str
+    cik: str
+    company_name: str
+    form_type: str
+    filing_date: str
+    path_cik: str
+    reason: FilingReason
+    record_location: str
+    request_observation_id: str
+
+
+@dataclass(frozen=True)
+class HeldFiling:
+    """An in-scope filing withheld because its master-index rows disagree."""
+
+    accession_number: str
+    reasons: tuple[FilingReason, ...]
+
+
+@dataclass(frozen=True)
+class ReasonCount:
+    """``unit`` is "row" for out-of-scope rows and "filing" for held filings."""
+
+    reason: FilingReason
+    unit: str
+    count: int
+
+
+@dataclass(frozen=True)
 class DiscoveryResult:
     filings: tuple[DiscoveredFiling, ...]
     documents: tuple[DiscoveredDocument, ...]
@@ -138,6 +182,36 @@ class DiscoveryResult:
     configuration_id: str
     configuration_fingerprint: str
     completed_request_metadata: tuple[CompletedRequestMetadata, ...] = ()
+    out_of_scope_rows: tuple[OutOfScopeRow, ...] = ()
+
+    @property
+    def held_filings(self) -> tuple[HeldFiling, ...]:
+        """In-scope filings whose rows, including out-of-scope rows, disagree."""
+        rows_by_accession: dict[str, list[_RowIdentity]] = {}
+        for filing in self.filings:
+            identity = _filing_row_identity(filing)
+            rows_by_accession.setdefault(identity.accession_number, []).append(identity)
+        for row in self.out_of_scope_rows:
+            if row.accession_number in rows_by_accession:
+                rows_by_accession[row.accession_number].append(_scope_row_identity(row))
+        held = []
+        for accession, rows in sorted(rows_by_accession.items()):
+            reasons = _conflict_reasons(rows)
+            if reasons:
+                held.append(HeldFiling(accession, reasons))
+        return tuple(held)
+
+    @property
+    def counts_by_reason(self) -> tuple[ReasonCount, ...]:
+        """Count out-of-scope rows and held filings; a filing counts once per reason."""
+        counts = Counter((row.reason, "row") for row in self.out_of_scope_rows)
+        counts.update(
+            (reason, "filing") for held in self.held_filings for reason in held.reasons
+        )
+        return tuple(
+            ReasonCount(reason, unit, count)
+            for (reason, unit), count in sorted(counts.items())
+        )
 
 
 @dataclass(frozen=True)
@@ -496,18 +570,56 @@ def _parser_issue(
     )
 
 
-def _filing_metadata_key(filing: DiscoveredFiling) -> tuple[object, ...]:
+@dataclass(frozen=True)
+class _RowIdentity:
+    accession_number: str
+    cik: str
+    company_name: str
+    form_type: str
+    filing_date: str
+    path_cik: str
+
+
+def _padded_cik(value: str) -> str:
+    return value.lstrip("0").zfill(10)
+
+
+def _filing_row_identity(filing: DiscoveredFiling) -> _RowIdentity:
     candidate = filing.candidate
-    return (
+    return _RowIdentity(
         candidate.filing.accession_number,
+        _padded_cik(candidate.registrant.cik or ""),
+        candidate.registrant.name or "",
+        candidate.filing.form_type.casefold(),
         candidate.filing.filing_date,
-        candidate.filing.form_type,
-        candidate.filing.accession_prefix_cik,
-        candidate.registrant.cik,
-        candidate.registrant.name,
-        candidate.filing_path,
-        candidate.path_cik,
+        _padded_cik(candidate.path_cik),
     )
+
+
+def _scope_row_identity(row: OutOfScopeRow) -> _RowIdentity:
+    return _RowIdentity(
+        row.accession_number,
+        _padded_cik(row.cik),
+        row.company_name,
+        row.form_type.casefold(),
+        row.filing_date,
+        _padded_cik(row.path_cik),
+    )
+
+
+def _conflict_reasons(rows: list[_RowIdentity]) -> tuple[FilingReason, ...]:
+    """Compare rows of one accession. Names and paths may differ between CIKs."""
+    reasons: list[FilingReason] = []
+    ciks = {row.cik for row in rows}
+    if len({(row.cik, row.path_cik) for row in rows}) > len(ciks):
+        reasons.append(FilingReason.ARCHIVE_PATH_CONFLICT)
+    if len({(row.cik, row.company_name) for row in rows}) > len(ciks):
+        reasons.append(FilingReason.COMPANY_NAME_CONFLICT)
+    if len({row.filing_date for row in rows}) > 1:
+        reasons.append(FilingReason.FILING_DATE_CONFLICT)
+    if len({row.form_type for row in rows}) > 1:
+        reasons.append(FilingReason.FORM_TYPE_CONFLICT)
+    return tuple(reasons)
 
 
 def _document_source_url(source_index_url: str, relative_path: str) -> str:
@@ -601,6 +713,14 @@ def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
             item.raw_record or "",
         ),
     ))
+    out_of_scope_rows = tuple(sorted(
+        result.out_of_scope_rows,
+        key=lambda row: (
+            row.accession_number,
+            row.request_observation_id,
+            row.record_location,
+        ),
+    ))
     completed_metadata = tuple(sorted(
         result.completed_request_metadata,
         key=lambda item: item.observation_id,
@@ -614,41 +734,63 @@ def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
         warnings=warnings,
         completed_request_ids=completed,
         completed_request_metadata=completed_metadata,
+        out_of_scope_rows=out_of_scope_rows,
     )
 
 
-def _filing_identity_issues(
-    filings: list[DiscoveredFiling],
-) -> tuple[list[DiscoveryIssue], list[DiscoveryIssue]]:
-    errors: list[DiscoveryIssue] = []
-    warnings: list[DiscoveryIssue] = []
-    seen_by_accession: dict[str, DiscoveredFiling] = {}
+_IDENTITY_ISSUE_CODES = frozenset(
+    {"CONFLICTING_FILING_METADATA", "DUPLICATE_FILING", "REGISTRANT_NAME_CHANGED"}
+)
+
+
+def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
+    """Replace filing-identity issues with ones derived from all rows in the result."""
+    errors = [item for item in result.errors if item.code not in _IDENTITY_ISSUE_CODES]
+    warnings = [item for item in result.warnings if item.code not in _IDENTITY_ISSUE_CODES]
+    held = {item.accession_number: item.reasons for item in result.held_filings}
+    first_requests: dict[str, str] = {}
+    seen_rows: set[_RowIdentity] = set()
     for filing in sorted(
-        filings,
+        result.filings,
         key=lambda item: (
-            _filing_metadata_key(item),
+            item.candidate.filing.accession_number,
             item.request_observation_ids,
+            item.candidate.candidate_id,
         ),
     ):
-        accession = filing.candidate.filing.accession_number
-        previous = seen_by_accession.get(accession)
-        if previous is None:
-            seen_by_accession[accession] = filing
-        elif _filing_metadata_key(previous) == _filing_metadata_key(filing):
+        identity = _filing_row_identity(filing)
+        request_id = filing.request_observation_ids[0]
+        first_requests.setdefault(identity.accession_number, request_id)
+        if identity in seen_rows:
             warnings.append(_issue(
                 "DUPLICATE_FILING",
                 "the same filing metadata was discovered more than once.",
                 "filing",
-                request_observation_id=filing.request_observation_ids[0],
+                request_observation_id=request_id,
+                raw_record=filing.candidate.raw_row,
             ))
-        else:
-            errors.append(_issue(
-                "CONFLICTING_FILING_METADATA",
-                "the same accession has conflicting filing metadata.",
-                "filing",
-                request_observation_id=filing.request_observation_ids[0],
+        seen_rows.add(identity)
+    for accession, reasons in held.items():
+        errors.append(_issue(
+            "CONFLICTING_FILING_METADATA",
+            f"filing is held back because its rows disagree: {', '.join(reasons)}.",
+            "filing",
+            request_observation_id=first_requests[accession],
+            raw_record=accession,
+        ))
+    names_by_cik: dict[str, set[str]] = {}
+    for row in seen_rows:
+        if row.accession_number not in held:
+            names_by_cik.setdefault(row.cik, set()).add(row.company_name)
+    for cik, names in names_by_cik.items():
+        if len(names) > 1:
+            warnings.append(_issue(
+                "REGISTRANT_NAME_CHANGED",
+                f"CIK {cik} has {len(names)} names; the latest filing's name is used.",
+                "registrant",
+                raw_record=cik,
             ))
-    return errors, warnings
+    return replace(result, errors=tuple(errors), warnings=tuple(warnings))
 
 
 def _request_series_issues(
@@ -727,6 +869,7 @@ def _checkpoint_integrity_issues(
         ),
         ("warnings", previous.warnings, DiscoveryIssue),
         ("errors", previous.errors, DiscoveryIssue),
+        ("out_of_scope_rows", previous.out_of_scope_rows, OutOfScopeRow),
     )
     for collection_name, collection, expected_type in collection_specs:
         if not isinstance(collection, tuple):
@@ -1171,6 +1314,7 @@ def discover_from_inputs(
         completed.add(observation.observation_id)
 
     filings: list[DiscoveredFiling] = []
+    out_of_scope_rows: list[OutOfScopeRow] = []
     filings_by_accession: dict[str, list[DiscoveredFiling]] = {}
     for known in known_filings:
         filings_by_accession.setdefault(
@@ -1216,7 +1360,19 @@ def discover_from_inputs(
         for candidate in parsed.records:
             filing_date = date.fromisoformat(candidate.filing.filing_date)
             form = candidate.filing.form_type.casefold()
+            scope_row = OutOfScopeRow(
+                accession_number=candidate.filing.accession_number,
+                cik=candidate.registrant.cik or "",
+                company_name=candidate.registrant.name or "",
+                form_type=candidate.filing.form_type,
+                filing_date=candidate.filing.filing_date,
+                path_cik=candidate.path_cik,
+                reason=FilingReason.OUT_OF_SCOPE_DATE,
+                record_location=candidate.provenance.record_location,
+                request_observation_id=observation.observation_id,
+            )
             if not config.start_date <= filing_date <= config.end_date:
+                out_of_scope_rows.append(scope_row)
                 warnings.append(_issue(
                     "OUT_OF_SCOPE_DATE",
                     "filing date is outside the configured discovery range.",
@@ -1227,6 +1383,9 @@ def discover_from_inputs(
                 ))
                 continue
             if form not in {value.casefold() for value in config.filing_forms}:
+                out_of_scope_rows.append(
+                    replace(scope_row, reason=FilingReason.OUT_OF_SCOPE_FORM)
+                )
                 warnings.append(_issue(
                     "OUT_OF_SCOPE_FORM",
                     "filing form is outside the configured candidate forms.",
@@ -1250,10 +1409,6 @@ def discover_from_inputs(
             )
             filings.append(discovered)
             filings_by_accession.setdefault(accession, []).append(discovered)
-
-    identity_errors, identity_warnings = _filing_identity_issues(filings)
-    errors.extend(identity_errors)
-    warnings.extend(identity_warnings)
 
     documents: list[DiscoveredDocument] = []
     accession_inputs = [
@@ -1402,8 +1557,9 @@ def discover_from_inputs(
             completed_metadata[observation_id]
             for observation_id in sorted(completed_metadata)
         ),
+        out_of_scope_rows=tuple(out_of_scope_rows),
     )
-    return _sort_result(result)
+    return _sort_result(_with_identity_issues(result))
 
 
 def resume_discovery(
@@ -1545,15 +1701,9 @@ def resume_discovery(
                     _canonical_accession(item.accession_number),
                     (observation_id,),
                 )
-    identity_errors, identity_warnings = _filing_identity_issues(filings)
-    errors.extend(identity_errors)
-    warnings = [
-        *previous.warnings,
-        *new_result.warnings,
-        *identity_warnings,
-    ]
+    warnings = [*previous.warnings, *new_result.warnings]
     errors.extend(_request_series_issues(tuple(requests_by_id.values())))
-    return _sort_result(DiscoveryResult(
+    return _sort_result(_with_identity_issues(DiscoveryResult(
         filings=tuple(filings),
         documents=(*previous.documents, *new_result.documents),
         requests=tuple(requests_by_id.values()),
@@ -1578,7 +1728,11 @@ def resume_discovery(
                 key=lambda metadata: metadata.observation_id,
             )
         ),
-    ))
+        out_of_scope_rows=(
+            *previous.out_of_scope_rows,
+            *new_result.out_of_scope_rows,
+        ),
+    )))
 
 
 def discovery_to_manifest(
@@ -1586,28 +1740,55 @@ def discovery_to_manifest(
 ) -> tuple[SecManifest, tuple[DiscoveryIssue, ...]]:
     """Convert valid discovery records to a manifest-compatible subset."""
     issues: list[DiscoveryIssue] = []
-    filings_by_accession: dict[str, DiscoveredFiling] = {}
-    registrants: list[FilingRegistrant] = []
-    for filing in result.filings:
-        accession = filing.candidate.filing.accession_number
-        previous = filings_by_accession.get(accession)
-        if previous is None:
-            filings_by_accession[accession] = filing
-            registrants.append(filing.candidate.registrant)
-        elif _filing_metadata_key(previous) != _filing_metadata_key(filing):
-            issues.append(_issue(
-                "MANIFEST_CONFLICTING_FILING",
-                "conflicting filing metadata prevents manifest conversion.",
-                accession,
-            ))
-        else:
-            continue
+    held = {item.accession_number: item.reasons for item in result.held_filings}
+    rows_by_accession: dict[str, list[DiscoveredFiling]] = {}
+    for row in result.filings:
+        accession = row.candidate.filing.accession_number
+        if accession not in held:
+            rows_by_accession.setdefault(accession, []).append(row)
+    for accession, reasons in held.items():
+        issues.append(_issue(
+            "MANIFEST_CONFLICTING_FILING",
+            f"held-back filing is not converted: {', '.join(reasons)}.",
+            accession,
+        ))
+
+    filings_by_accession: dict[str, Filing] = {}
+    registrants: dict[str, FilingRegistrant] = {}
+    for accession, rows in sorted(
+        rows_by_accession.items(),
+        key=lambda entry: (entry[1][0].candidate.filing.filing_date, entry[0]),
+    ):
+        rows.sort(key=lambda item: (
+            _filing_row_identity(item).cik,
+            item.request_observation_ids,
+            item.candidate.candidate_id,
+        ))
+        # Filings are visited oldest first, so the latest filing's name is kept.
+        for row in rows:
+            registrants[row.candidate.registrant.registrant_id] = row.candidate.registrant
+        filings_by_accession[accession] = replace(
+            rows[0].candidate.filing,
+            registrant_ids=tuple(dict.fromkeys(
+                row.candidate.registrant.registrant_id for row in rows
+            )),
+            provenance_ids=tuple(dict.fromkeys(
+                request_id for row in rows for request_id in row.request_observation_ids
+            )),
+        )
 
     exhibits: list[ExhibitOccurrence] = []
     for document in result.documents:
         if document.role != DocumentRole.EXHIBIT_CANDIDATE:
             continue
         accession = document.occurrence.accession_number
+        if accession in held:
+            issues.append(_issue(
+                "MANIFEST_EXHIBIT_FILING_HELD",
+                "exhibit belongs to a held-back filing.",
+                document.occurrence.provenance.record_location,
+            ))
+            continue
         if accession not in filings_by_accession:
             issues.append(_issue(
                 "MANIFEST_ORPHAN_EXHIBIT",
@@ -1653,11 +1834,8 @@ def discovery_to_manifest(
 
     manifest = SecManifest(
         schema_version=DISCOVERY_SCHEMA_VERSION,
-        registrants=tuple(registrants),
-        filings=tuple(
-            filing.candidate.filing
-            for filing in filings_by_accession.values()
-        ),
+        registrants=tuple(registrants.values()),
+        filings=tuple(filings_by_accession.values()),
         exhibits=tuple(exhibits),
         request_observations=result.requests,
     )

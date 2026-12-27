@@ -48,8 +48,9 @@ often belongs to a filing agent.
 Filing dates must be valid `YYYY-MM-DD` (quarterly) or `YYYYMMDD` (daily) dates.
 They are stored as `YYYY-MM-DD`; the raw row is kept unchanged. The parser retains unexpected
 forms and returns an `UNEXPECTED_FORM_TYPE` warning rather than filtering them.
-Exact duplicate rows and repeated accessions produce errors, but each otherwise
-valid source row remains a separate candidate record.
+Exact duplicate rows and an accession repeated under the same CIK produce errors.
+One accession listed under several CIKs is normal and produces none. Each
+otherwise valid source row remains a separate candidate record.
 
 ### Accession-level `index.json`
 
