@@ -427,7 +427,7 @@ def parse_global_master_index(
         return MasterIndexParseResult((), tuple(errors), tuple(warnings))
 
     seen_rows: dict[tuple[str, ...], int] = {}
-    seen_accessions: dict[tuple[str, str], int] = {}
+    seen_accessions: dict[tuple[str, str], tuple[int, tuple[str, ...], str]] = {}
     header_seen = False
 
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
@@ -586,13 +586,17 @@ def parse_global_master_index(
         # One filing is listed once under each of its CIKs, so only a repeat under
         # the same CIK is a duplicate.
         accession_key = (archive_path.accession_number, _canonical_cik(cik))
+        row_without_name = (form_type, filing_date, filing_path)
         if accession_key in seen_accessions:
-            errors.append(
+            first_line, first_row, first_name = seen_accessions[accession_key]
+            # A company can be listed twice under different names; that is not an error.
+            only_name_differs = first_row == row_without_name and first_name != company_name
+            (warnings if only_name_differs else errors).append(
                 _issue(
                     "DUPLICATE_ACCESSION",
                     (
                         "accession also appears for this CIK on line "
-                        f"{seen_accessions[accession_key]}; "
+                        f"{first_line}; "
                         "both filing rows are retained."
                     ),
                     source_id,
@@ -602,7 +606,7 @@ def parse_global_master_index(
                 )
             )
         else:
-            seen_accessions[accession_key] = line_number
+            seen_accessions[accession_key] = (line_number, row_without_name, company_name)
 
         registrant = FilingRegistrant(
             registrant_id=_stable_id("registrant-cik", _canonical_cik(cik)),

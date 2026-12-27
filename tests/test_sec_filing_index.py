@@ -434,6 +434,17 @@ def test_one_accession_under_several_ciks_is_not_a_duplicate() -> None:
     assert [record.registrant.cik for record in result.records] == ["1", "2"]
 
 
+def test_name_only_difference_on_one_accession_is_a_warning() -> None:
+    result = parse_global_master_index(
+        _master_text(_master_row(company="Old Co"), _master_row(company="New Co")),
+        source_id="two-names",
+    )
+
+    assert result.errors == ()
+    assert [issue.code for issue in result.warnings] == ["DUPLICATE_ACCESSION"]
+    assert len(result.records) == 2
+
+
 def test_padded_cik_does_not_hide_a_duplicate_accession() -> None:
     result = parse_global_master_index(
         _master_text(

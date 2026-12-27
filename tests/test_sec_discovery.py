@@ -241,12 +241,55 @@ def test_company_with_several_filings_is_one_registrant_with_its_latest_name() -
         assert len(manifest.filings) == 3
 
 
+def test_two_names_for_one_cik_on_one_filing_warn_and_use_the_latest_source() -> None:
+    older = replace(
+        _rows_input(_row(name="Old Co"), url="https://example.com/z.idx"),
+        retrieved_at="2025-01-31T23:30:00-05:00",
+    )
+    # Earlier as text, but the later instant once the offsets are applied.
+    newer = replace(
+        _rows_input(_row(cik="0000000001", name="New Co"), url="https://example.com/a.idx"),
+        retrieved_at="2025-02-01T05:00:00Z",
+    )
+    for inputs in ((older, newer), (newer, older)):
+        result = discover_from_inputs(inputs, _config())
+        assert result.errors == ()
+        assert result.held_filings == ()
+        assert [issue.code for issue in result.warnings] == ["REGISTRANT_NAMES_DIFFER"]
+        assert "'New Co'" in result.warnings[0].message
+        assert "'Old Co'" in result.warnings[0].message
+        assert result.warnings[0].raw_record == ACCESSION
+        assert {item.candidate.registrant.name for item in result.filings} == {
+            "Old Co",
+            "New Co",
+        }
+
+        manifest, issues = discovery_to_manifest(result)
+        assert issues == ()
+        assert [item.name for item in manifest.registrants] == ["New Co"]
+        assert len(manifest.filings) == 1
+
+    resumed = resume_discovery(
+        discover_from_inputs((newer,), _config()), (older,), _config()
+    )
+    assert resumed == discover_from_inputs((older, newer), _config())
+
+
+def test_two_names_in_one_file_use_the_last_line() -> None:
+    names = [f"Name {number}" for number in range(11)]
+    result = discover_from_inputs(
+        (_rows_input(*(_row(name=name) for name in names)),), _config()
+    )
+    assert result.errors == ()
+    manifest, _ = discovery_to_manifest(result)
+    assert [item.name for item in manifest.registrants] == ["Name 10"]
+
+
 @pytest.mark.parametrize(
     ("second_row", "reasons"),
     [
         (_row(cik="2", form="10-K"), (FilingReason.FORM_TYPE_CONFLICT,)),
         (_row(cik="2", filed="2025-01-04"), (FilingReason.FILING_DATE_CONFLICT,)),
-        (_row(name="Other Co"), (FilingReason.COMPANY_NAME_CONFLICT,)),
         (
             _row().replace("edgar/data/1/", "edgar/data/7/"),
             (FilingReason.ARCHIVE_PATH_CONFLICT,),
@@ -1137,7 +1180,7 @@ def test_resume_applies_filing_identity_rules_across_checkpoints() -> None:
     assert "DUPLICATE_FILING" in _warning_codes(duplicate)
     assert len(duplicate.filings) == 2
 
-    company_conflict = resume_discovery(
+    renamed = resume_discovery(
         previous,
         (
             _master_input(
@@ -1150,7 +1193,8 @@ def test_resume_applies_filing_identity_rules_across_checkpoints() -> None:
         ),
         _config(),
     )
-    assert "CONFLICTING_FILING_METADATA" in _codes(company_conflict)
+    assert "CONFLICTING_FILING_METADATA" not in _codes(renamed)
+    assert "REGISTRANT_NAMES_DIFFER" in _warning_codes(renamed)
 
     for changed_text in (
         _master_text(form="10-K"),

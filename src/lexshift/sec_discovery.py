@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from urllib.parse import urljoin
 
@@ -77,7 +77,6 @@ class FilingReason(StrEnum):
     OUT_OF_SCOPE_DATE = "OUT_OF_SCOPE_DATE"
     OUT_OF_SCOPE_FORM = "OUT_OF_SCOPE_FORM"
     ARCHIVE_PATH_CONFLICT = "ARCHIVE_PATH_CONFLICT"
-    COMPANY_NAME_CONFLICT = "COMPANY_NAME_CONFLICT"
     FILING_DATE_CONFLICT = "FILING_DATE_CONFLICT"
     FORM_TYPE_CONFLICT = "FORM_TYPE_CONFLICT"
 
@@ -608,18 +607,49 @@ def _scope_row_identity(row: OutOfScopeRow) -> _RowIdentity:
 
 
 def _conflict_reasons(rows: list[_RowIdentity]) -> tuple[FilingReason, ...]:
-    """Compare rows of one accession. Names and paths may differ between CIKs."""
+    """Compare rows of one accession. Paths may differ between CIKs; names are not compared."""
     reasons: list[FilingReason] = []
     ciks = {row.cik for row in rows}
     if len({(row.cik, row.path_cik) for row in rows}) > len(ciks):
         reasons.append(FilingReason.ARCHIVE_PATH_CONFLICT)
-    if len({(row.cik, row.company_name) for row in rows}) > len(ciks):
-        reasons.append(FilingReason.COMPANY_NAME_CONFLICT)
     if len({row.filing_date for row in rows}) > 1:
         reasons.append(FilingReason.FILING_DATE_CONFLICT)
     if len({row.form_type for row in rows}) > 1:
         reasons.append(FilingReason.FORM_TYPE_CONFLICT)
     return tuple(reasons)
+
+
+def _latest_rows_by_cik(
+    rows: list[DiscoveredFiling],
+    retrieved_at: Mapping[str, datetime | None],
+) -> dict[str, DiscoveredFiling]:
+    """Pick, for each CIK of one accession, the row from the latest source.
+
+    The latest source is the most recently retrieved master index, then the later
+    line in it. Equal retrieval times are ordered by request ID, which is arbitrary
+    but does not depend on input order.
+    """
+    def source_order(row: DiscoveredFiling) -> tuple[datetime, str, int]:
+        request_id = row.request_observation_ids[0]
+        line = row.candidate.provenance.record_location.removeprefix("line:")
+        return (
+            retrieved_at.get(request_id) or datetime.min.replace(tzinfo=UTC),
+            request_id,
+            int(line) if line.isdecimal() else 0,
+        )
+
+    return {
+        _filing_row_identity(row).cik: row for row in sorted(rows, key=source_order)
+    }
+
+
+def _retrieval_times(
+    requests: tuple[RequestObservation, ...],
+) -> dict[str, datetime | None]:
+    return {
+        request.observation_id: parse_utc_timestamp(request.retrieved_at)
+        for request in requests
+    }
 
 
 def _document_source_url(source_index_url: str, relative_path: str) -> str:
@@ -739,7 +769,12 @@ def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
 
 
 _IDENTITY_ISSUE_CODES = frozenset(
-    {"CONFLICTING_FILING_METADATA", "DUPLICATE_FILING", "REGISTRANT_NAME_CHANGED"}
+    {
+        "CONFLICTING_FILING_METADATA",
+        "DUPLICATE_FILING",
+        "REGISTRANT_NAME_CHANGED",
+        "REGISTRANT_NAMES_DIFFER",
+    }
 )
 
 
@@ -750,6 +785,7 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
     held = {item.accession_number: item.reasons for item in result.held_filings}
     first_requests: dict[str, str] = {}
     seen_rows: set[_RowIdentity] = set()
+    rows_by_accession: dict[str, list[DiscoveredFiling]] = {}
     for filing in sorted(
         result.filings,
         key=lambda item: (
@@ -761,6 +797,7 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
         identity = _filing_row_identity(filing)
         request_id = filing.request_observation_ids[0]
         first_requests.setdefault(identity.accession_number, request_id)
+        rows_by_accession.setdefault(identity.accession_number, []).append(filing)
         if identity in seen_rows:
             warnings.append(_issue(
                 "DUPLICATE_FILING",
@@ -778,10 +815,27 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
             request_observation_id=first_requests[accession],
             raw_record=accession,
         ))
+    retrieved_at = _retrieval_times(result.requests)
     names_by_cik: dict[str, set[str]] = {}
-    for row in seen_rows:
-        if row.accession_number not in held:
-            names_by_cik.setdefault(row.cik, set()).add(row.company_name)
+    for accession, rows in rows_by_accession.items():
+        filing_names: dict[str, set[str]] = {}
+        for row in rows:
+            identity = _filing_row_identity(row)
+            filing_names.setdefault(identity.cik, set()).add(identity.company_name)
+        for cik, latest in _latest_rows_by_cik(rows, retrieved_at).items():
+            latest_name = _filing_row_identity(latest).company_name
+            if accession not in held:
+                names_by_cik.setdefault(cik, set()).add(latest_name)
+            if len(filing_names[cik]) > 1:
+                names = ", ".join(repr(name) for name in sorted(filing_names[cik]))
+                warnings.append(_issue(
+                    "REGISTRANT_NAMES_DIFFER",
+                    f"CIK {cik} has several names on this filing: {names}; "
+                    f"the latest source's name is {latest_name!r}.",
+                    "filing",
+                    request_observation_id=latest.request_observation_ids[0],
+                    raw_record=accession,
+                ))
     for cik, names in names_by_cik.items():
         if len(names) > 1:
             warnings.append(_issue(
@@ -1755,6 +1809,7 @@ def discovery_to_manifest(
 
     filings_by_accession: dict[str, Filing] = {}
     registrants: dict[str, FilingRegistrant] = {}
+    retrieved_at = _retrieval_times(result.requests)
     for accession, rows in sorted(
         rows_by_accession.items(),
         key=lambda entry: (entry[1][0].candidate.filing.filing_date, entry[0]),
@@ -1765,7 +1820,7 @@ def discovery_to_manifest(
             item.candidate.candidate_id,
         ))
         # Filings are visited oldest first, so the latest filing's name is kept.
-        for row in rows:
+        for row in _latest_rows_by_cik(rows, retrieved_at).values():
             registrants[row.candidate.registrant.registrant_id] = row.candidate.registrant
         filings_by_accession[accession] = replace(
             rows[0].candidate.filing,

@@ -72,13 +72,18 @@ of scope are compared too. If they disagree, the filing is held back:
 |---|---|
 | `FORM_TYPE_CONFLICT` | form type |
 | `FILING_DATE_CONFLICT` | filing date |
-| `COMPANY_NAME_CONFLICT` | company name, for the same CIK |
 | `ARCHIVE_PATH_CONFLICT` | archive path CIK, for the same CIK |
 
 A held-back filing keeps its rows and documents in the result, is listed in
 `held_filings` with every reason, and produces one `CONFLICTING_FILING_METADATA`
 error. It does not reach the manifest. Which company is the filer or the subject
 is not inferred. Identical rows for the same CIK produce a duplicate warning.
+
+Different company names for one CIK on one accession do not hold the filing back.
+A `REGISTRANT_NAMES_DIFFER` warning records every name. The name from the latest
+source is used: the most recently retrieved master index, then the later line in it.
+Sources with the same retrieval time are ordered by request ID, so the choice is
+repeatable but arbitrary.
 
 `counts_by_reason` counts out-of-scope rows (`unit="row"`) and held-back filings
 (`unit="filing"`). It counts source rows, so a row that appears in both a daily and
