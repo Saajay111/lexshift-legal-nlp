@@ -231,10 +231,15 @@ def render_page(
     ))
 
 
+class _Server(ThreadingHTTPServer):
+    # On Windows, reuse would let two labelers' servers share one port unnoticed.
+    allow_reuse_address = False
+
+
 def make_server(
     items: Sequence[LabelItem], contracts: Sequence[Contract], store: LabelStore,
     *, port: int = 8765,
-) -> ThreadingHTTPServer:
+) -> _Server:
     """Create the local labeling server; the caller runs ``serve_forever``."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -303,4 +308,4 @@ def make_server(
         def log_message(self, format: str, *args: object) -> None:
             return None
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return _Server(("127.0.0.1", port), Handler)

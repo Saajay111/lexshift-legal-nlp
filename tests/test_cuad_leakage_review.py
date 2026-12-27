@@ -126,6 +126,12 @@ def test_labeling_saves_and_moves_to_the_next_unlabeled_pair(site) -> None:
     assert status == 200 and "All 2 pairs are labeled" in text
 
 
+def test_two_labelers_cannot_share_one_port(site, tmp_path: Path) -> None:
+    _, _, port = site
+    with pytest.raises(OSError):
+        make_server(ITEMS, [LEFT, RIGHT], LabelStore(tmp_path / "other.csv"), port=port)
+
+
 def test_bad_requests_change_nothing(site) -> None:
     request, store, port = site
     origin = {"Origin": f"http://127.0.0.1:{port}"}
