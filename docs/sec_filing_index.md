@@ -55,22 +55,20 @@ otherwise valid source row remains a separate candidate record.
 
 ### Accession-level `index.json`
 
-`parse_accession_index_json` accepts a JSON object with the SEC-style structure
-`{"directory": {"item": [...]}}`. Directory `name`, `parent`, and
-`last-modified` metadata are preserved when present. The accession may be provided explicitly or derived from a numeric accession
-directory name. If `directory.name` is present, it must itself be a valid
-accession and must match any supplied accession. Invalid or conflicting
-accession identity prevents document records from being emitted.
+`parse_accession_index_json` accepts a JSON object with the SEC structure
+`{"directory": {"item": [...]}}` and reads it only as a file listing. If
+`directory.name` is present, it must be exactly
+`/Archives/edgar/data/<CIK>/<18-digit accession>`. Its accession must match any
+supplied accession. An invalid or conflicting identity prevents document records
+from being emitted. `parent-dir` and `last-modified` are kept when present.
 
 Each valid item must have a safe relative `name`. The parser exposes its basename,
-relative path, source-array order, optional positive-integer `sequence`,
-`type`, `description`, and non-negative `size` (including comma-grouped SEC
-size strings). Duplicate sequence values are reported; source-array order is
-preserved and is not replaced by sequence order. Original item metadata is
-retained as canonical JSON. The `sequence`, `type`,
-`description`, and `size` fields may be absent; no values are invented for
-them. Unknown document types are retained with a warning and are not classified
-as eligible or ineligible agreements.
+relative path, source-array order, and non-negative `size`, including comma-grouped
+sizes. A blank size, as SEC uses for submission files, is unknown and not an error.
+
+In a real listing `type` is an icon name such as `text.gif`. The item is kept as
+canonical JSON, but the parser never reads a document type, sequence, or description
+from it. Those fields are empty until discovery fills them in from the header page.
 
 Items remain distinct by source-array position, even when their names and all
 other values are identical. Absolute paths, traversal components, encoded
@@ -124,7 +122,7 @@ exhibit provenance. These offline fixture parsers do not invent HTTP
 request observations to satisfy that constraint. They keep fixture/path and
 record-location provenance alongside the schema filing records; a later
 ingestion step must attach actual manifest-compatible request provenance.
-`ParsedDocumentOccurrence` keeps `sequence` optional and does not invent a
+`ParsedDocumentOccurrence` leaves the sequence empty and does not invent a
 document URL, because the foundation's `ExhibitOccurrence` currently requires
 a sequence and source URLs. A separate, explicit mapping step must identify
 which indexed document entries are exhibits before creating schema
@@ -174,22 +172,14 @@ establish that the listed document was retrieved. Content retrieval requires a
 separate acquisition process and provenance that binds acquired bytes to the
 intended document.
 
-## Synthetic-format deviations and limitations
+## Format evidence and limitations
 
 - Master-index parsing is tested against one quarterly and one daily excerpt; see
   `sec_real_samples.md`. Other SEC path layouts are rejected rather than guessed.
-- Real `index.json` files are not supported yet: their full-path directory names
-  are rejected.
+- Listing parsing is tested against one real `index.json`.
 - Only the five listed master-index preamble labels are recognized; unknown
   pre-header lines are reported.
 - The parser reports forms outside a finite common-form set as warnings. That
   set is diagnostic only and is not an authoritative SEC form registry.
-- SEC `index.json` normally exposes directory metadata and item `name`, `type`,
-  `size`, and `last-modified`. Synthetic fixtures may additionally include
-  `sequence` and `description`; those fields are preserved when present but are
-  not assumed to be universal SEC fields.
-- This parser treats `sequence` as a positive decimal integer and reports
-  duplicates. That is a parser validation rule, not a guarantee about all
-  upstream index variants.
 - The parser validates paths and metadata structure, not the existence,
   authenticity, or contents of any remote filing or document.

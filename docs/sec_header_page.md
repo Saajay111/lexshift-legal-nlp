@@ -2,7 +2,7 @@
 
 `parse_filing_header_page` reads the text of one filing's
 `<accession>-index-headers.html` page. This page states what each document is, so
-it is the source for document type, sequence, and description. The parser makes no
+discovery uses it as the source for document type, sequence, and description. The parser makes no
 network requests and classifies nothing.
 
 ## What is read

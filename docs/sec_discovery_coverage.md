@@ -22,8 +22,12 @@ The discovery test suite covers:
   inventories;
 - missing exhibit inventories;
 - invalid request URLs;
-- duplicate exhibit filenames and source occurrences;
-- exact primary-document path matching;
+- duplicate listed and header filenames;
+- the primary rule: sequence 1 with the filing's form type;
+- exact filename matching between listing and header page;
+- every reason for holding back or not classifying a document, with counts;
+- listings and header pages arriving in any order and across resumes;
+- work that grows in step with the number of filings;
 - missing primary-document inventory reporting;
 - missing exhibit sequences;
 - deterministic reruns;
@@ -42,7 +46,8 @@ The discovery test suite covers:
 - partial accession provenance and contradictory source identity;
 - manifest compatibility and manifest validation.
 
-The tests use synthetic fixtures only. No network request is made.
+Most tests use synthetic fixtures. The parsers are also tested against the real
+samples described in `sec_real_samples.md`. No network request is made.
 
 ## Reproducibility
 
@@ -66,9 +71,8 @@ different real artifacts must remain distinguishable.
 - No coverage claim is made for all SEC filing types or historical layouts.
 - The default filing-form candidate tuple is provisional and not frozen.
 - The 2021–2025 date window is provisional and not frozen.
-- The parser accepts a limited synthetic master-index format.
-- Accession-index parsing preserves optional sequence metadata but does not
-  assume that every upstream SEC variant supplies it.
+- Format support rests on two master-index excerpts, one listing, and one header
+  page. No real matching set for one filing has been tested.
 - Source URLs are derived from the source-index URL and safe relative path;
   no network response verifies that derivation.
 - A successful index request does not prove that listed document content was

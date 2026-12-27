@@ -1,100 +1,14 @@
-"""Header-page parser tests. The page builder below makes synthetic pages only."""
+"""Header-page parser tests."""
 
 from pathlib import Path
 
 import pytest
+from sec_synthetic import ACCESSION, PRIMARY_DOCUMENT, header_document, header_page, header_party
 
 from lexshift.sec_header_page import parse_filing_header_page
 
 REAL_DIR = Path(__file__).parent / "fixtures" / "sec_real"
 REAL_PAGE = REAL_DIR / "0001193125-24-152391-index-headers.html"
-ACCESSION = "0000000001-25-000001"
-
-
-def _document(
-    document_type: str | None = "EX-10.1",
-    sequence: str | None = "2",
-    filename: str | None = "ex10.htm",
-    description: str | None = "AGREEMENT",
-    *,
-    close: bool = True,
-) -> str:
-    fields = (
-        ("TYPE", document_type),
-        ("SEQUENCE", sequence),
-        ("FILENAME", filename),
-        ("DESCRIPTION", description),
-    )
-    lines = ["&lt;DOCUMENT&gt;"]
-    lines += [f"&lt;{tag}&gt;{value}" for tag, value in fields if value is not None]
-    lines += ["&lt;TEXT&gt;", f'<a href="other.htm">Document - file: {filename}</a><br>']
-    if close:
-        lines.append("&lt;/DOCUMENT&gt;")
-    return "\n".join(lines)
-
-
-PRIMARY = _document("8-K", "1", "main.htm", "8-K")
-
-
-def _party(
-    role: str = "FILER",
-    cik: str = "0000000001",
-    name: str = "Synthetic Issuer",
-    *,
-    former: str | None = None,
-    form: str = "8-K",
-) -> str:
-    text = (
-        f"{role}:\n\n\tCOMPANY DATA:\t\n"
-        f"\t\tCOMPANY CONFORMED NAME:\t\t\t{name}\n"
-        f"\t\tCENTRAL INDEX KEY:\t\t\t{cik}\n\n"
-        f"\tFILING VALUES:\n\t\tFORM TYPE:\t\t{form}\n"
-    )
-    if former is not None:
-        text += (
-            "\n\tFORMER COMPANY:\t\n"
-            f"\t\tFORMER CONFORMED NAME:\t{former}\n"
-            "\t\tDATE OF NAME CHANGE:\t20200101\n"
-        )
-    return text
-
-
-def _page(
-    *documents: str,
-    parties: tuple[str, ...] = (_party(),),
-    accession: str = ACCESSION,
-    form: str = "8-K",
-    filed: str = "20250103",
-    count: str | None = None,
-    copy_accession: str | None = None,
-    copy_form: str | None = None,
-) -> str:
-    documents = documents or (PRIMARY, _document())
-    return "\n".join(
-        (
-            f"<HTML><HEAD><TITLE>SEC EDGAR Submission {accession}</TITLE>",
-            "<!--",
-            f"<SEC-HEADER>{accession}.hdr.sgml : {filed}",
-            f"<ACCESSION-NUMBER>{copy_accession or accession}",
-            f"<TYPE>{copy_form or form}",
-            "</SEC-HEADER>",
-            "-->",
-            "</HEAD><BODY>",
-            f"<PRE>&lt;SEC-DOCUMENT&gt;{accession}-index.html : {filed}",
-            f"&lt;SEC-HEADER&gt;{accession}.hdr.sgml : {filed}",
-            f"&lt;ACCEPTANCE-DATETIME&gt;{filed}080602",
-            f"ACCESSION NUMBER:\t\t{accession}",
-            f"CONFORMED SUBMISSION TYPE:\t{form}",
-            f"PUBLIC DOCUMENT COUNT:\t\t{count or len(documents)}",
-            f"FILED AS OF DATE:\t\t{filed}",
-            "",
-            *parties,
-            "&lt;/SEC-HEADER&gt;",
-            *documents,
-            "&lt;/SEC-DOCUMENT&gt;</PRE></BODY></HTML>",
-        )
-    )
-
 
 def _parse(text: object, **updates: object):
     return parse_filing_header_page(text, source_id="header", **updates)
@@ -186,10 +100,10 @@ def test_excerpt_header_text_is_understood_once_escaped_into_a_page(path: Path) 
 
 def test_former_name_is_not_a_party_and_unstated_roles_are_not_inferred() -> None:
     header = _parse(
-        _page(parties=(
-            _party("SUBJECT COMPANY", "0000000001", "Target Co", former="Old Target"),
-            _party("FILED BY", "0000000002", "Buyer Co", form="SC 13D"),
-            _party("SUBJECT COMPANY", "1", "Target Co"),
+        header_page(parties=(
+            header_party("SUBJECT COMPANY", "0000000001", "Target Co", former="Old Target"),
+            header_party("FILED BY", "0000000002", "Buyer Co", form="SC 13D"),
+            header_party("SUBJECT COMPANY", "1", "Target Co"),
         ))
     ).header
     assert header is not None
@@ -204,9 +118,9 @@ def test_former_name_is_not_a_party_and_unstated_roles_are_not_inferred() -> Non
 
 def test_values_are_unescaped_once_and_cannot_pose_as_tags() -> None:
     header = _parse(
-        _page(
-            PRIMARY,
-            _document(
+        header_page(
+            PRIMARY_DOCUMENT,
+            header_document(
                 filename="a&amp;b.htm",
                 description="R&amp;D &lt;TYPE&gt;EX-99 &amp;lt;DOCUMENT&amp;gt; &copy R&D",
             ),
@@ -222,7 +136,10 @@ def test_values_are_unescaped_once_and_cannot_pose_as_tags() -> None:
 @pytest.mark.parametrize("separator", ["\u2028", "\u2029"])
 def test_unicode_line_separators_do_not_start_a_new_tag_line(separator: str) -> None:
     result = _parse(
-        _page(PRIMARY, _document(description=f"TERMS{separator}&lt;TYPE&gt;EX-99"))
+        header_page(
+            PRIMARY_DOCUMENT,
+            header_document(description=f"TERMS{separator}&lt;TYPE&gt;EX-99"),
+        )
     )
     assert result.errors == ()
     assert result.header is not None
@@ -230,13 +147,15 @@ def test_unicode_line_separators_do_not_start_a_new_tag_line(separator: str) -> 
 
 
 def test_link_targets_are_ignored() -> None:
-    header = _parse(_page()).header
+    header = _parse(header_page()).header
     assert header is not None
     assert [item.filename for item in header.documents] == ["main.htm", "ex10.htm"]
 
 
 def test_missing_optional_fields_and_sequence_gaps_are_kept() -> None:
-    result = _parse(_page(PRIMARY, _document("GRAPHIC", "7", "logo.jpg", None)))
+    result = _parse(
+        header_page(PRIMARY_DOCUMENT, header_document("GRAPHIC", "7", "logo.jpg", None))
+    )
     assert result.errors == ()
     assert result.warnings == ()
     assert result.header is not None
@@ -248,28 +167,31 @@ def test_missing_optional_fields_and_sequence_gaps_are_kept() -> None:
     ("text", "code"),
     [
         ("", "MISSING_HEADER_SECTION"),
-        (_page().replace("<PRE>", "<DIV>"), "MISSING_HEADER_SECTION"),
-        (_page() + "<PRE></PRE>", "MISSING_HEADER_SECTION"),
-        (_page().replace("&lt;/SEC-HEADER&gt;\n", ""), "UNCLOSED_HEADER"),
-        (_page().replace("&lt;SEC-HEADER&gt;", ""), "UNCLOSED_HEADER"),
-        (_page(PRIMARY, _document(close=False)), "UNCLOSED_DOCUMENT"),
-        (_page(_document("8-K", "1", "m.htm", close=False), _document()), "UNCLOSED_DOCUMENT"),
-        (_page().replace("&lt;/SEC-DOCUMENT&gt;", "&lt;/DOCUMENT&gt;"), "UNCLOSED_DOCUMENT"),
-        (_page(accession="0000000001-25-1"), "INVALID_HEADER_ACCESSION"),
-        (_page(accession="0000000001-25-000002"), "ACCESSION_MISMATCH"),
-        (_page(copy_accession="0000000001-25-000002"), "HEADER_COPY_MISMATCH"),
-        (_page(copy_form="10-K"), "HEADER_COPY_MISMATCH"),
-        (_page().replace("<ACCESSION-NUMBER>", "<X>"), "HEADER_COPY_MISMATCH"),
-        (_page().replace("CONFORMED SUBMISSION TYPE:\t8-K", ""), "INVALID_HEADER_FORM"),
+        (header_page().replace("<PRE>", "<DIV>"), "MISSING_HEADER_SECTION"),
+        (header_page() + "<PRE></PRE>", "MISSING_HEADER_SECTION"),
+        (header_page().replace("&lt;/SEC-HEADER&gt;\n", ""), "UNCLOSED_HEADER"),
+        (header_page().replace("&lt;SEC-HEADER&gt;", ""), "UNCLOSED_HEADER"),
+        (header_page(PRIMARY_DOCUMENT, header_document(close=False)), "UNCLOSED_DOCUMENT"),
         (
-            _page().replace(
+            header_page(header_document("8-K", "1", "m.htm", close=False), header_document()),
+            "UNCLOSED_DOCUMENT",
+        ),
+        (header_page().replace("&lt;/SEC-DOCUMENT&gt;", "&lt;/DOCUMENT&gt;"), "UNCLOSED_DOCUMENT"),
+        (header_page(accession="0000000001-25-1"), "INVALID_HEADER_ACCESSION"),
+        (header_page(accession="0000000001-25-000002"), "ACCESSION_MISMATCH"),
+        (header_page(copy_accession="0000000001-25-000002"), "HEADER_COPY_MISMATCH"),
+        (header_page(copy_form="10-K"), "HEADER_COPY_MISMATCH"),
+        (header_page().replace("<ACCESSION-NUMBER>", "<X>"), "HEADER_COPY_MISMATCH"),
+        (header_page().replace("CONFORMED SUBMISSION TYPE:\t8-K", ""), "INVALID_HEADER_FORM"),
+        (
+            header_page().replace(
                 "CONFORMED SUBMISSION TYPE:\t8-K",
                 "CONFORMED SUBMISSION TYPE:\t8-K\nCONFORMED SUBMISSION TYPE:\t10-K",
             ),
             "INVALID_HEADER_FORM",
         ),
-        (_page().replace("AGREEMENT", "A\x00B"), "INVALID_INPUT_CONTROL_CHARACTER"),
-        (_page().replace("AGREEMENT", "A\ud800B"), "INVALID_INPUT_ENCODING"),
+        (header_page().replace("AGREEMENT", "A\x00B"), "INVALID_INPUT_CONTROL_CHARACTER"),
+        (header_page().replace("AGREEMENT", "A\ud800B"), "INVALID_INPUT_ENCODING"),
         (None, "INVALID_INPUT_TYPE"),
     ],
 )
@@ -282,21 +204,21 @@ def test_untrustworthy_pages_are_rejected_whole(text: object, code: str) -> None
 @pytest.mark.parametrize(
     ("document", "code"),
     [
-        (_document(filename=None), "INVALID_DOCUMENT_PATH"),
-        (_document(filename="../up.htm"), "INVALID_DOCUMENT_PATH"),
-        (_document(filename="a/b.htm"), "INVALID_DOCUMENT_PATH"),
-        (_document(sequence="zero"), "INVALID_SEQUENCE"),
-        (_document(sequence="0"), "INVALID_SEQUENCE"),
-        (_document(sequence=None), "INVALID_SEQUENCE"),
-        (_document(sequence="1"), "DUPLICATE_SEQUENCE"),
-        (_document(document_type=None), "INVALID_DOCUMENT_TYPE"),
-        (_document(document_type=" "), "INVALID_DOCUMENT_TYPE"),
-        (_document(description="A\n&lt;TYPE&gt;EX-99"), "INVALID_DOCUMENT_TYPE"),
-        (_document(description="A&#10;B"), "INVALID_DESCRIPTION"),
+        (header_document(filename=None), "INVALID_DOCUMENT_PATH"),
+        (header_document(filename="../up.htm"), "INVALID_DOCUMENT_PATH"),
+        (header_document(filename="a/b.htm"), "INVALID_DOCUMENT_PATH"),
+        (header_document(sequence="zero"), "INVALID_SEQUENCE"),
+        (header_document(sequence="0"), "INVALID_SEQUENCE"),
+        (header_document(sequence=None), "INVALID_SEQUENCE"),
+        (header_document(sequence="1"), "DUPLICATE_SEQUENCE"),
+        (header_document(document_type=None), "INVALID_DOCUMENT_TYPE"),
+        (header_document(document_type=" "), "INVALID_DOCUMENT_TYPE"),
+        (header_document(description="A\n&lt;TYPE&gt;EX-99"), "INVALID_DOCUMENT_TYPE"),
+        (header_document(description="A&#10;B"), "INVALID_DESCRIPTION"),
     ],
 )
 def test_bad_document_fields_are_errors_but_the_entry_stays(document: str, code: str) -> None:
-    result = _parse(_page(PRIMARY, document))
+    result = _parse(header_page(PRIMARY_DOCUMENT, document))
     assert _codes(result.errors) == [code]
     assert result.header is not None
     assert len(result.header.documents) == 2
@@ -304,13 +226,13 @@ def test_bad_document_fields_are_errors_but_the_entry_stays(document: str, code:
 
 def test_unusual_header_fields_are_warnings() -> None:
     result = _parse(
-        _page(
-            _document("8-K", "1", "main.htm").replace(
+        header_page(
+            header_document("8-K", "1", "main.htm").replace(
                 "&lt;TEXT&gt;", "&lt;FLAWED&gt;yes\n&lt;TEXT&gt;"
             ),
             filed="20251399",
             count="many",
-            parties=(_party(cik="0"),),
+            parties=(header_party(cik="0"),),
         ).replace("<!--", "").replace("-->", "")
     )
     assert result.errors == ()
@@ -328,13 +250,13 @@ def test_unusual_header_fields_are_warnings() -> None:
 
 
 def test_source_labels_are_checked_and_parsing_is_deterministic() -> None:
-    assert _codes(parse_filing_header_page(_page(), source_id=" x ").errors) == [
+    assert _codes(parse_filing_header_page(header_page(), source_id=" x ").errors) == [
         "INVALID_SOURCE_ID"
     ]
-    assert _codes(_parse(_page(), source_path="a\nb").errors) == ["INVALID_SOURCE_PATH"]
-    assert _codes(_parse(_page(), accession_number="bad").errors) == [
+    assert _codes(_parse(header_page(), source_path="a\nb").errors) == ["INVALID_SOURCE_PATH"]
+    assert _codes(_parse(header_page(), accession_number="bad").errors) == [
         "INVALID_ACCESSION_NUMBER"
     ]
-    first, second = _parse(_page()), _parse(_page())
+    first, second = _parse(header_page()), _parse(header_page())
     assert first == second
-    assert _parse(_page().replace("\n", "\r\n")).header.documents[1].filename == "ex10.htm"
+    assert _parse(header_page().replace("\n", "\r\n")).header.documents[1].filename == "ex10.htm"

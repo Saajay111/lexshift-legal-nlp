@@ -1,0 +1,50 @@
+{
+  "directory": {
+    "item": [
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "9999999903-25-000001-index-headers.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "9999999903-25-000001-index.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "9999999903-25-000001.txt",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "atlas-8k.htm",
+        "type": "text.gif",
+        "size": "20480"
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "atlas-ex101.htm",
+        "type": "text.gif",
+        "size": "40960"
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "atlas-ex991.htm",
+        "type": "text.gif",
+        "size": "10240"
+      },
+      {
+        "last-modified": "2025-03-14 16:05:00",
+        "name": "logo.jpg",
+        "type": "image2.gif",
+        "size": "2048"
+      }
+    ],
+    "name": "/Archives/edgar/data/9999999901/999999990325000001",
+    "parent-dir": "/Archives/edgar/data/9999999901"
+  }
+}
