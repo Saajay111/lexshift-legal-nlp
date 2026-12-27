@@ -11,7 +11,11 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
-from lexshift.sec_schema import parse_utc_timestamp
+from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
+    json_nesting_exceeds_limit,
+    parse_utc_timestamp,
+)
 
 SCHEMA_VERSION = "sec-acquisition-1"
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
@@ -1251,6 +1255,8 @@ def manifest_to_json(manifest: AcquisitionManifest) -> str:
 
 def manifest_from_json(text: str) -> AcquisitionManifest:
     try:
+        if json_nesting_exceeds_limit(text):
+            raise ValueError(f"manifest JSON nesting exceeds {MAX_JSON_NESTING} levels")
 
         def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
             result: dict[str, object] = {}
@@ -1491,5 +1497,5 @@ def manifest_from_json(text: str) -> AcquisitionManifest:
         if validate_manifest(manifest):
             raise ValueError("manifest failed integrity validation")
         return manifest
-    except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
         raise ValueError("manifest JSON contains malformed structures or field types") from exc

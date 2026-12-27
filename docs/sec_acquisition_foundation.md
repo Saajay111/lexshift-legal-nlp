@@ -102,7 +102,8 @@ exchange toward pacing and accounting.
 Acquisition manifests serialize as canonical compact JSON with sorted keys and
 stable collection ordering. Records that share a sort key are ordered by their
 full canonical content, so input order never affects the output. Deserialization reconstructs typed records and
-rejects manifests that fail structural/integrity validation. Selection digests
+rejects manifests that fail structural/integrity validation. Arrays and objects
+may nest at most 64 levels; deeper text raises `ValueError` before parsing. Selection digests
 sort by selection ID, then full canonical content; policy fingerprints include all policy fields. No local
 filesystem paths are included in these digests except the runtime output root,
 which is intentionally not part of the policy fingerprint.

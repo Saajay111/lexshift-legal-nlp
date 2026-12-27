@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -24,6 +25,7 @@ from lexshift.sec_acquisition_schema import (
     validate_sec_url,
     validate_selected_artifact,
 )
+from lexshift.sec_schema import MAX_JSON_NESTING
 
 DIGEST = "a" * 64
 URL = "https://www.sec.gov/Archives/edgar/data/x/doc.htm"
@@ -879,6 +881,41 @@ def test_attempt_numbers_are_unique_and_retry_metadata_is_validated() -> None:
 def test_deserializer_converts_malformed_json_structures_to_value_error(text: str) -> None:
     with pytest.raises(ValueError):
         manifest_from_json(text)
+
+
+def test_deserializer_rejects_excess_nesting_before_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def nested(depth: int) -> str:
+        return "[" * depth + "]" * depth
+
+    # At the limit the text is parsed, then rejected because the root is not an object.
+    with pytest.raises(ValueError, match="top-level structure"):
+        manifest_from_json(nested(MAX_JSON_NESTING))
+
+    def unexpected_parse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the nesting limit must be enforced before parsing")
+
+    monkeypatch.setattr(json, "loads", unexpected_parse)
+    for depth in (MAX_JSON_NESTING + 1, 100_000):
+        with pytest.raises(ValueError, match=f"nesting exceeds {MAX_JSON_NESTING} levels"):
+            manifest_from_json(nested(depth))
+
+
+def test_deserializer_ignores_brackets_inside_strings() -> None:
+    manifest = manifest_with_attempt(
+        "failed", diagnostic='\\"[{' * (MAX_JSON_NESTING + 1)
+    )
+    assert manifest_from_json(manifest_to_json(manifest)) == manifest
+
+
+def test_deserializer_converts_recursion_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def exhausted(*args: object, **kwargs: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", exhausted)
+    with pytest.raises(ValueError, match="malformed structures"):
+        manifest_from_json("{}")
 
 
 def test_selection_id_is_artifact_request_identity() -> None:

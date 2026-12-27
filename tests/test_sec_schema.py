@@ -4,6 +4,7 @@ import pytest
 
 from lexshift.sec_manifest import SecManifest, manifest_to_json, validate_sec_manifest
 from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
     AgreementContentVersion,
     AgreementFamily,
     AgreementParty,
@@ -26,6 +27,7 @@ from lexshift.sec_schema import (
     StatusObservation,
     SubmittingEntity,
     canonical_utc_timestamp,
+    json_nesting_exceeds_limit,
     parse_utc_timestamp,
     validate_content_version,
     validate_exhibit_occurrence,
@@ -1414,3 +1416,22 @@ def test_invalid_status_values_are_reported_safely() -> None:
             "member_of_family", [],  # type: ignore[arg-type]
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[" * MAX_JSON_NESTING, False),
+        ("[" * (MAX_JSON_NESTING + 1), True),
+        ('{"a":[' * (MAX_JSON_NESTING // 2) + "{", True),
+        ("[]" * (MAX_JSON_NESTING + 1), False),
+        ('"' + "[" * (MAX_JSON_NESTING + 1) + '"', False),
+        (r'"\"' + "[" * (MAX_JSON_NESTING + 1) + '"', False),
+        (r'"\\"' + "[" * (MAX_JSON_NESTING + 1), True),
+        ('"' + "[" * (MAX_JSON_NESTING + 1), False),
+    ],
+)
+def test_json_nesting_limit_counts_only_structural_brackets(
+    text: str, expected: bool
+) -> None:
+    assert json_nesting_exceeds_limit(text) is expected

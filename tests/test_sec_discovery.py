@@ -1064,6 +1064,26 @@ def test_resume_checkpoint_failure_preserves_previous_errors() -> None:
     assert resumed.errors[0].location == preserved.location
 
 
+@pytest.mark.parametrize("field", ["configuration_id", "schema_version", "parser_version"])
+def test_resume_observation_config_failure_preserves_previous_errors(field: str) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    preserved = discover_from_inputs((_master_input(text="{"),), _config()).errors[0]
+    changed = replace(
+        previous,
+        errors=(preserved,),
+        requests=(replace(previous.requests[0], **{field: "other"}),),
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "DATA_BEFORE_HEADER",
+        "INVALID_CHECKPOINT_OBSERVATION",
+    ]
+    assert resumed.errors[0] == preserved
+    assert "conflicts with" in resumed.errors[1].message
+
+
 @pytest.mark.parametrize(
     ("config", "checkpoint_change", "expected_code"),
     [

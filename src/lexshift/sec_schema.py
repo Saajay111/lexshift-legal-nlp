@@ -10,6 +10,25 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
 
+# Explicit because Python's own JSON recursion limit differs between versions.
+MAX_JSON_NESTING = 64
+# A whole string literal (closed or not), or one structural bracket.
+_JSON_NESTING_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?|[\[\]{}]', re.DOTALL)
+
+
+def json_nesting_exceeds_limit(text: str) -> bool:
+    """Check array and object depth without parsing, ignoring brackets in strings."""
+    depth = 0
+    for match in _JSON_NESTING_TOKEN.finditer(text):
+        token = match.group()
+        if token in ("[", "{"):
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                return True
+        elif token in ("]", "}"):
+            depth -= 1
+    return False
+
 
 class RetrievalState(StrEnum):
     NOT_REQUESTED = "not_requested"

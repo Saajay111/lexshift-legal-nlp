@@ -87,7 +87,9 @@ the associated error identifies exactly where it occurred. Invalid optional
 document metadata is reported, while other safely parsed fields are retained.
 Malformed or excessively nested JSON, non-finite constants, and unsupported
 numeric representations return structured errors rather than escaping as
-parser exceptions. JSON numbers are parsed without binary floating-point
+parser exceptions. Arrays and objects may nest at most 64 levels. This is checked
+before parsing, ignores brackets inside strings, and gives `MALFORMED_JSON`, so
+the result does not depend on the Python version. JSON numbers are parsed without binary floating-point
 conversion. Canonical metadata JSON sorts object keys, uses compact JSON
 separators and ASCII string escaping, and preserves each numeric token exactly.
 Thus `1.00000000000000001`, `1.0`, and `1E+03` remain distinguishable; equivalent

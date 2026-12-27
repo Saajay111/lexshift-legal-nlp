@@ -1444,7 +1444,10 @@ def resume_discovery(
     if checkpoint_errors:
         return replace(
             previous,
-            errors=checkpoint_errors,
+            errors=(
+                *_preserved_checkpoint_errors(previous),
+                *checkpoint_errors,
+            ),
         )
 
     errors: list[DiscoveryIssue] = list(previous.errors)

@@ -14,10 +14,12 @@ from typing import Any
 from urllib.parse import unquote
 
 from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
     Filing,
     FilingRegistrant,
     RetrievalState,
     is_valid_http_url,
+    json_nesting_exceeds_limit,
 )
 
 PARSER_NAME = "lexshift-sec-filing-index"
@@ -847,6 +849,18 @@ def parse_accession_index_json(
             _issue(
                 "INVALID_INPUT_ENCODING",
                 "accession index text must be representable as UTF-8.",
+                source_id,
+                source_path,
+                "$",
+            )
+        )
+        return AccessionIndexParseResult((), None, tuple(errors), tuple(warnings))
+
+    if json_nesting_exceeds_limit(text):
+        errors.append(
+            _issue(
+                "MALFORMED_JSON",
+                f"JSON nesting exceeds {MAX_JSON_NESTING} levels.",
                 source_id,
                 source_path,
                 "$",

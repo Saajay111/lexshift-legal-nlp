@@ -12,6 +12,7 @@ from lexshift.sec_filing_index import (
     parse_global_master_index,
 )
 from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
     Filing,
     RetrievalState,
     validate_filing,
@@ -945,6 +946,52 @@ def test_json_numeric_overflow_and_nesting_return_errors(text: str) -> None:
 
     assert "MALFORMED_JSON" in _error_codes(result)
     assert result.records == ()
+
+
+def _index_json_nested_to(depth: int) -> str:
+    # The root and directory objects account for the first two levels.
+    arrays = depth - 2
+    return (
+        '{"directory":{"name":"000000000125000001","item":[{"name":"doc.htm"}],"extra":'
+        + "[" * arrays
+        + "]" * arrays
+        + "}}"
+    )
+
+
+def test_json_nesting_at_the_limit_is_parsed() -> None:
+    result = parse_accession_index_json(
+        _index_json_nested_to(MAX_JSON_NESTING), source_id="nesting-limit"
+    )
+
+    assert result.errors == ()
+    assert len(result.records) == 1
+
+
+def test_json_nesting_over_the_limit_is_rejected_before_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = _index_json_nested_to(MAX_JSON_NESTING + 1)
+
+    def unexpected_parse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the nesting limit must be enforced before parsing")
+
+    monkeypatch.setattr(json, "loads", unexpected_parse)
+    result = parse_accession_index_json(text, source_id="nesting-over-limit")
+
+    assert [issue.code for issue in result.errors] == ["MALFORMED_JSON"]
+    assert str(MAX_JSON_NESTING) in result.errors[0].message
+    assert result.records == ()
+
+
+def test_json_nesting_ignores_brackets_inside_strings() -> None:
+    note = '\\"[{' * (MAX_JSON_NESTING + 1)
+    result = parse_accession_index_json(
+        _index_json({"name": "doc.htm", "note": note}), source_id="bracket-text"
+    )
+
+    assert result.errors == ()
+    assert len(result.records) == 1
 
 
 @pytest.mark.parametrize(
