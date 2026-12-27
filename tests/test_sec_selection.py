@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from lexshift.sec_acquisition_schema import AcquisitionFailureCategory
 from lexshift.sec_discovery import (
     DiscoveryConfig,
     DiscoveryInput,
@@ -251,3 +252,30 @@ def test_selection_output_sorts_by_selection_id() -> None:
     assert [item.selection_id for item in result.selections] == ["a-request", "z-request"]
     assert reverse.selections == result.selections
     assert reverse.selection_sha256 == result.selection_sha256
+
+
+def test_selection_failures_use_the_selection_category() -> None:
+    manifest = _single_manifest()
+    selection = _built(manifest).selections[0]
+    results = (
+        validate_selection_set(object(), (selection,)),
+        validate_selection_set(manifest, "not-a-collection"),
+        validate_selection_set(manifest, ()),
+        validate_selection_set(manifest, (object(),)),
+        validate_selection_set(manifest, (selection, selection)),
+        validate_selection_set(manifest, (replace(selection, document_role="primary"),)),
+        validate_selection_set(manifest, (replace(selection, document_role="unknown"),)),
+        validate_selection_set(
+            manifest, (replace(selection, discovery_manifest_sha256="0" * 64),)
+        ),
+        validate_selection_set(
+            manifest, (replace(selection, discovery_request_observation_ids=("unknown",)),)
+        ),
+        build_selection_set(manifest, ("unknown",)),
+        build_selection_set(manifest, ()),
+    )
+    for result in results:
+        assert result.issues
+        assert {issue.category for issue in result.issues} == {
+            AcquisitionFailureCategory.SELECTION
+        }

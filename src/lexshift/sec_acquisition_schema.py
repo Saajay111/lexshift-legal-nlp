@@ -18,6 +18,7 @@ MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 
 
 class AcquisitionFailureCategory(StrEnum):
+    SELECTION = "selection"
     TRANSPORT = "transport"
     HTTP = "http"
     RESPONSE_INVALID = "response_invalid"
@@ -462,6 +463,19 @@ def validate_manifest(
                     attempt.attempt_id,
                 )
             )
+        if (
+            selected_request is not None
+            and attempt.requested_url != selected_request.requested_url
+        ):
+            issues.append(
+                AcquisitionIssue(
+                    "attempt_requested_url_mismatch",
+                    "attempt requested URL must match its selected artifact",
+                    AcquisitionFailureCategory.CHECKPOINT,
+                    attempt.artifact_request_id,
+                    attempt.attempt_id,
+                )
+            )
         if type(attempt.attempt_number) is not int or not 1 <= attempt.attempt_number <= 3:
             issues.append(
                 AcquisitionIssue(
@@ -493,6 +507,17 @@ def validate_manifest(
                 AcquisitionIssue(
                     "invalid_failure_category",
                     "failure_category is invalid",
+                    AcquisitionFailureCategory.CHECKPOINT,
+                    attempt.artifact_request_id,
+                    attempt.attempt_id,
+                )
+            )
+        # Selection errors are found before any network attempt exists.
+        if attempt.failure_category == AcquisitionFailureCategory.SELECTION:
+            issues.append(
+                AcquisitionIssue(
+                    "attempt_has_selection_failure",
+                    "attempt cannot have the selection failure category",
                     AcquisitionFailureCategory.CHECKPOINT,
                     attempt.artifact_request_id,
                     attempt.attempt_id,
@@ -638,6 +663,20 @@ def validate_manifest(
                     AcquisitionIssue(
                         "redirect_final_url_mismatch",
                         "final URL does not match the terminal redirect target",
+                        AcquisitionFailureCategory.CHECKPOINT,
+                        attempt.artifact_request_id,
+                        attempt.attempt_id,
+                    )
+                )
+            if (
+                not redirect_observations
+                and attempt.final_url is not None
+                and attempt.final_url != attempt.requested_url
+            ):
+                issues.append(
+                    AcquisitionIssue(
+                        "final_url_without_redirect",
+                        "final URL must equal the requested URL when no redirect is recorded",
                         AcquisitionFailureCategory.CHECKPOINT,
                         attempt.artifact_request_id,
                         attempt.attempt_id,
@@ -1183,11 +1222,12 @@ def policy_fingerprint(policy: AcquisitionPolicy) -> str:
 
 
 def selection_digest(items: tuple[SelectedArtifact, ...]) -> str:
-    return hashlib.sha256(
-        canonical_json(
-            [asdict(item) for item in sorted(items, key=lambda item: item.selection_id)]
-        ).encode("utf-8")
-    ).hexdigest()
+    # Break selection_id ties on content so the digest never depends on input order.
+    records = sorted(
+        (asdict(item) for item in items),
+        key=lambda item: (item["selection_id"], canonical_json(item)),
+    )
+    return hashlib.sha256(canonical_json(records).encode("utf-8")).hexdigest()
 
 
 def manifest_digest(manifest: AcquisitionManifest) -> str:

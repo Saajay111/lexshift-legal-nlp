@@ -593,6 +593,13 @@ def test_manifest_digest_ignores_order_of_records_with_equal_sort_keys() -> None
         assert manifest_digest(swapped) == manifest_digest(ordered)
 
 
+def test_selection_digest_ignores_order_of_records_with_equal_ids() -> None:
+    first = selected()
+    second = selected(source_occurrence_id="occ-2")
+    assert first.selection_id == second.selection_id
+    assert selection_digest((first, second)) == selection_digest((second, first))
+
+
 def test_shared_blob_rejects_conflicting_hash_or_path() -> None:
     manifest = base_manifest()
     artifact = manifest.artifacts[0]
@@ -672,6 +679,160 @@ def test_redirect_chain_rejects_invalid_status_hosts_discontinuity_and_loops(
         issue.code for issue in validate_manifest(replace(manifest, attempts=(attempt,)))
     }
     assert code in codes
+
+
+OTHER_URL = "https://www.sec.gov/Archives/edgar/data/x/other.htm"
+ATTEMPT_STATES: dict[str, dict[str, object]] = {
+    "succeeded": {},
+    "failed": {
+        "outcome": "failed",
+        "http_status": None,
+        "body_complete": False,
+        "entity_byte_count": 0,
+        "failure_category": AcquisitionFailureCategory.TRANSPORT,
+        "response_headers": (),
+    },
+    "partial": {
+        "outcome": "partial",
+        "http_status": None,
+        "body_complete": False,
+        "failure_category": AcquisitionFailureCategory.TRANSPORT,
+        "partial_entity_sha256": DIGEST,
+        "response_headers": (),
+    },
+}
+
+
+def manifest_with_attempt(state: str, **changes: object) -> AcquisitionManifest:
+    """Return a manifest whose single attempt has the given outcome and changes."""
+    manifest = base_manifest()
+    attempt = replace(manifest.attempts[0], **{**ATTEMPT_STATES[state], **changes})
+    artifacts = (
+        (replace(manifest.artifacts[0], final_url=attempt.final_url),)
+        if state == "succeeded"
+        else ()
+    )
+    return replace(manifest, attempts=(attempt,), artifacts=artifacts)
+
+
+@pytest.mark.parametrize("state", ATTEMPT_STATES)
+def test_attempt_requested_url_must_match_selected_request(state: str) -> None:
+    manifest = manifest_with_attempt(state, requested_url=OTHER_URL, final_url=OTHER_URL)
+    issues = validate_manifest(manifest)
+    assert [issue.code for issue in issues] == ["attempt_requested_url_mismatch"]
+    assert issues[0].artifact_request_id == "request-1"
+    assert issues[0].attempt_id == "attempt-1"
+
+
+@pytest.mark.parametrize("state", ATTEMPT_STATES)
+def test_final_url_without_redirects_must_match_requested_url(state: str) -> None:
+    manifest = manifest_with_attempt(state, final_url=OTHER_URL)
+    assert [issue.code for issue in validate_manifest(manifest)] == [
+        "final_url_without_redirect"
+    ]
+
+
+@pytest.mark.parametrize("state", ATTEMPT_STATES)
+def test_attempts_without_redirects_accept_the_requested_url(state: str) -> None:
+    assert validate_manifest(manifest_with_attempt(state)) == []
+
+
+@pytest.mark.parametrize("state", ["failed", "partial"])
+def test_unsuccessful_attempts_may_omit_final_url(state: str) -> None:
+    assert validate_manifest(manifest_with_attempt(state, final_url=None)) == []
+
+
+@pytest.mark.parametrize("state", ATTEMPT_STATES)
+def test_redirected_attempts_must_end_at_terminal_target(state: str) -> None:
+    redirects = (RedirectObservation(302, URL, OTHER_URL),)
+    valid = manifest_with_attempt(
+        state, redirect_observations=redirects, final_url=OTHER_URL
+    )
+    assert validate_manifest(valid) == []
+    wrong = manifest_with_attempt(state, redirect_observations=redirects, final_url=URL)
+    assert [issue.code for issue in validate_manifest(wrong)] == [
+        "redirect_final_url_mismatch"
+    ]
+
+
+def test_attempt_url_binding_is_checked_per_request() -> None:
+    manifest = base_manifest()
+    selections = (
+        manifest.selected_artifacts[0],
+        selected(
+            selection_id="request-2",
+            source_occurrence_id="occ-2",
+            requested_url=OTHER_URL,
+        ),
+    )
+    second = replace(
+        manifest.attempts[0],
+        attempt_id="attempt-2",
+        artifact_request_id="request-2",
+        source_occurrence_id="occ-2",
+    )
+    crossed = replace(
+        manifest,
+        selected_artifacts=selections,
+        selection_sha256=selection_digest(selections),
+        attempts=(manifest.attempts[0], second),
+    )
+    issues = validate_manifest(crossed)
+    assert [(issue.code, issue.attempt_id) for issue in issues] == [
+        ("attempt_requested_url_mismatch", "attempt-2")
+    ]
+
+
+def test_selection_failure_category_round_trips() -> None:
+    issue = AcquisitionIssue(
+        "requested_url_mismatch", "mismatch", AcquisitionFailureCategory.SELECTION
+    )
+    manifest = replace(base_manifest(), issues=(issue,))
+    encoded = manifest_to_json(manifest)
+    assert '"category":"selection"' in encoded
+    assert manifest_from_json(encoded) == manifest
+    assert validate_manifest(manifest) == []
+
+
+def test_corrupted_manifest_selection_remains_a_checkpoint_failure() -> None:
+    manifest = replace(
+        base_manifest(), selected_artifacts=(selected(document_role="unknown"),)
+    )
+    issues = [item for item in validate_manifest(manifest) if item.code == "invalid_selection"]
+    assert issues
+    assert {item.category for item in issues} == {AcquisitionFailureCategory.CHECKPOINT}
+
+
+@pytest.mark.parametrize("state", ATTEMPT_STATES)
+def test_attempts_cannot_fail_with_the_selection_category(state: str) -> None:
+    manifest = manifest_with_attempt(
+        state, failure_category=AcquisitionFailureCategory.SELECTION
+    )
+    issues = [
+        item
+        for item in validate_manifest(manifest)
+        if item.code == "attempt_has_selection_failure"
+    ]
+    assert len(issues) == 1
+    assert issues[0].category is AcquisitionFailureCategory.CHECKPOINT
+    assert issues[0].artifact_request_id == "request-1"
+    assert issues[0].attempt_id == "attempt-1"
+    with pytest.raises(ValueError, match="integrity validation"):
+        manifest_from_json(manifest_to_json(manifest))
+
+
+def test_attempt_requested_url_mismatch_is_a_checkpoint_failure() -> None:
+    manifest = manifest_with_attempt("failed", requested_url=OTHER_URL, final_url=OTHER_URL)
+    assert [(item.code, item.category) for item in validate_manifest(manifest)] == [
+        ("attempt_requested_url_mismatch", AcquisitionFailureCategory.CHECKPOINT)
+    ]
+
+
+def test_selection_digest_mismatch_is_a_checkpoint_failure() -> None:
+    manifest = replace(base_manifest(), selection_sha256="0" * 64)
+    assert [(item.code, item.category) for item in validate_manifest(manifest)] == [
+        ("selection_digest_mismatch", AcquisitionFailureCategory.CHECKPOINT)
+    ]
 
 
 def test_attempt_numbers_are_unique_and_retry_metadata_is_validated() -> None:

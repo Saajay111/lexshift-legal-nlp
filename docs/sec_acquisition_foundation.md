@@ -10,9 +10,9 @@ identification. `FakeTransport` is deterministic and cannot contact a network.
 `SelectedArtifact` identifies one explicitly selected discovery source
 occurrence. Its occurrence ID remains distinct from a content-addressed
 `AcquiredArtifact.artifact_id` (`sha256:<digest>`). Discovery records and the
-v0.4.4 schema are unchanged. Phase 1 validates references represented inside an
-acquisition manifest; checking that a selection really matches an external
-discovery manifest is an orchestration responsibility for a later phase.
+v0.4.4 schema are unchanged. Manifest validation checks references represented
+inside an acquisition manifest. The Phase 2A selection layer, described below,
+checks that a selection matches its external discovery manifest.
 
 The frozen Phase 1 identity rule is one selected artifact to one artifact
 request: `selection_id` is the `artifact_request_id`. Retries retain that
@@ -76,10 +76,18 @@ category. Partial attempts require an incomplete body and a transport, response
 validation, or HTTP failure category; retained partial entity bytes require a
 SHA-256 digest. A transport failure cannot claim an HTTP status. Failed attempts
 require a failure category; HTTP error responses retain the HTTP category even
-when their response bodies were fully read. Only successful attempts can
+when their response bodies were fully read. No attempt may use the `selection`
+category, because selection errors are found before any network attempt. Only successful attempts can
 support acquired artifact records. Distinct request and source-occurrence
 records may share an artifact ID and canonical blob path when their bytes have
 the same SHA-256 digest.
+
+Every attempt, whether successful, failed, or partial, is bound to its selected
+artifact: `requested_url` must equal the selection's `requested_url`. When no
+redirect is recorded, any `final_url` must equal `requested_url`. When redirects
+are recorded, `final_url` must equal the terminal redirect target; it may not be
+omitted, even if the attempt failed after the redirect. It names the last URL
+targeted and does not claim that URL responded.
 
 Each attempt stores immutable redirect observations with status code, source
 URL, and target URL. The schema checks recognized redirect statuses, HTTPS
@@ -92,9 +100,10 @@ exchange toward pacing and accounting.
 ## Serialization
 
 Acquisition manifests serialize as canonical compact JSON with sorted keys and
-stable collection ordering. Deserialization reconstructs typed records and
+stable collection ordering. Records that share a sort key are ordered by their
+full canonical content, so input order never affects the output. Deserialization reconstructs typed records and
 rejects manifests that fail structural/integrity validation. Selection digests
-sort by selection ID; policy fingerprints include all policy fields. No local
+sort by selection ID, then full canonical content; policy fingerprints include all policy fields. No local
 filesystem paths are included in these digests except the runtime output root,
 which is intentionally not part of the policy fingerprint.
 
@@ -122,8 +131,36 @@ contradictory, ungrounded, or mismatched selections produce structured
 `AcquisitionIssue` records. Valid outputs are sorted by selection ID and receive
 a deterministic selection digest.
 
+Selection-layer issues use the `selection` failure category. `checkpoint` is
+reserved for corrupted persisted manifests and checkpoints, including an
+acquisition manifest whose embedded selections are invalid.
+
+A corrupted discovery manifest passed to the selection layer is also reported as
+`selection`. That layer receives a typed in-memory `SecManifest` and cannot tell
+whether it was ever saved, so it reports only that selection could not proceed.
+Classifying a corrupted saved file belongs to the code that loads it.
+
+The schema version
+remains `sec-acquisition-1`: no field changed, and this repository has no code
+that persists acquisition manifests, so none need migration. A reader predating
+the `selection` category rejects manifests that use it rather than misreading
+them. Once manifests are persisted, a further category or validation change
+should be reviewed for a version bump.
+
 The current `SecManifest` stores exhibit source occurrences but does not store
 primary-document occurrence IDs and URLs as separate records. Phase 2A
 therefore builds and validates `exhibit_candidate` selections only. Primary
 document selection requires a discovery schema record that binds its occurrence
 ID and URL to the manifest digest; this phase does not add that schema record.
+
+## Open items
+
+These gaps were found in the Phase 2A review and are not fixed yet:
+
+1. A failed or partial attempt with no recorded redirect may omit `final_url`
+   even when a server responded, such as an HTTP 404 or an incomplete HTTP 200.
+2. `manifest_from_json` reports a corrupted saved manifest as a plain
+   `ValueError`. The `checkpoint` category and individual issues are lost.
+3. Text that cannot be encoded as UTF-8, such as a lone surrogate in a selection
+   ID, makes `validate_manifest` and `validate_selection_set` raise
+   `UnicodeEncodeError` instead of returning an issue.

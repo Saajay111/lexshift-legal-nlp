@@ -48,7 +48,7 @@ def _issue(
     return AcquisitionIssue(
         code,
         message,
-        AcquisitionFailureCategory.CHECKPOINT,
+        AcquisitionFailureCategory.SELECTION,
         artifact_request_id=request_id,
     )
 
