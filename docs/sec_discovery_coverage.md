@@ -78,6 +78,12 @@ different real artifacts must remain distinguishable.
 - A successful index request does not prove that listed document content was
   retrieved.
 - A failed request does not prove source unavailability.
+- One header page matching the primary rule, plus three derived excerpts, does not show
+  that the rule holds for every form type.
+- A party named only in the header page is reported but not added as a registrant.
+- Rows rejected by the master-index parser are errors, not part of the reason counts.
+- Each out-of-scope row also gives a warning, which will be heavy on a full
+  quarterly file.
 - No agreement eligibility, contract completeness, duplicate-contract
   adjudication, amendment grouping, or legal classification is performed.
 - No issuer resolution or filing-to-issuer inference is performed.
@@ -89,6 +95,17 @@ different real artifacts must remain distinguishable.
   configuration is an approved research protocol.
 - Checkpoint configuration fingerprints cover the implemented discovery
   dimensions but do not validate live SEC access behavior or research approval.
+
+## Open sampling decisions
+
+These belong to the research protocol and are not decided by the code:
+
+1. **Amended filings.** Are forms such as `8-K/A`, `S-1/A`, and `10-K/A` in scope? The
+   default forms contain only the unamended types, and a form must match exactly, so
+   every `/A` row is out of scope. Such rows are kept and counted under
+   `OUT_OF_SCOPE_FORM`. Including them could add agreements that were first filed with
+   an amendment, and also repeat agreements that the original filing already has.
+2. **Form list and dates.** The default forms and the 2021–2025 window are provisional.
 
 ## Access assumptions requiring review
 
