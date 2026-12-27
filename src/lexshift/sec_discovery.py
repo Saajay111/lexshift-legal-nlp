@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from urllib.parse import urljoin
 
@@ -18,6 +18,11 @@ from lexshift.sec_filing_index import (
     ParseIssue,
     parse_accession_index_json,
     parse_global_master_index,
+)
+from lexshift.sec_header_page import (
+    FilingHeader,
+    HeaderDocument,
+    parse_filing_header_page,
 )
 from lexshift.sec_manifest import SecManifest, validate_sec_manifest
 from lexshift.sec_schema import (
@@ -64,11 +69,33 @@ DEFAULT_FILING_FORM_CANDIDATES = frozenset(
 class DiscoveryInputKind(StrEnum):
     MASTER_INDEX = "master_index"
     ACCESSION_INDEX = "accession_index"
+    HEADER_PAGE = "header_page"
 
 
 class DocumentRole(StrEnum):
     PRIMARY = "primary"
     EXHIBIT_CANDIDATE = "exhibit_candidate"
+    OTHER = "other"
+    UNCLASSIFIED = "unclassified"
+
+
+class DocumentReason(StrEnum):
+    """Why a document is held back or unclassified. Such a document is never converted."""
+
+    NO_MATCHING_FILING = "NO_MATCHING_FILING"
+    FILING_HELD = "FILING_HELD"
+    HEADER_PAGES_DISAGREE = "HEADER_PAGES_DISAGREE"
+    HEADER_FORM_CONFLICT = "HEADER_FORM_CONFLICT"
+    LISTINGS_DISAGREE = "LISTINGS_DISAGREE"
+    FILE_NOT_LISTED = "FILE_NOT_LISTED"
+    DUPLICATE_HEADER_FILENAME = "DUPLICATE_HEADER_FILENAME"
+    DUPLICATE_LISTED_FILENAME = "DUPLICATE_LISTED_FILENAME"
+    INVALID_HEADER_ENTRY = "INVALID_HEADER_ENTRY"
+    HEADER_TYPE_MISSING = "HEADER_TYPE_MISSING"
+    HEADER_NOT_SUPPLIED = "HEADER_NOT_SUPPLIED"
+    HEADER_UNUSABLE = "HEADER_UNUSABLE"
+    NOT_IN_HEADER = "NOT_IN_HEADER"
+    SUBMISSION_FILE = "SUBMISSION_FILE"
 
 
 class FilingReason(StrEnum):
@@ -77,7 +104,6 @@ class FilingReason(StrEnum):
     OUT_OF_SCOPE_DATE = "OUT_OF_SCOPE_DATE"
     OUT_OF_SCOPE_FORM = "OUT_OF_SCOPE_FORM"
     ARCHIVE_PATH_CONFLICT = "ARCHIVE_PATH_CONFLICT"
-    COMPANY_NAME_CONFLICT = "COMPANY_NAME_CONFLICT"
     FILING_DATE_CONFLICT = "FILING_DATE_CONFLICT"
     FORM_TYPE_CONFLICT = "FORM_TYPE_CONFLICT"
 
@@ -136,6 +162,31 @@ class DiscoveredDocument:
     source_url: str | None
     request_observation_ids: tuple[str, ...]
     discovered_at: str
+    reason: DocumentReason | None = None
+    header_record_location: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveredListing:
+    """One parsed ``index.json``, kept so that documents can be rebuilt on resume."""
+
+    accession_number: str
+    cik: str | None
+    requested_url: str
+    request_observation_id: str
+    source_id: str
+    source_path: str | None
+    source_artifact_sha256: str | None
+    occurrences: tuple[ParsedDocumentOccurrence, ...]
+
+
+@dataclass(frozen=True)
+class DiscoveredHeader:
+    """One parsed header page, kept so that documents can be rebuilt on resume."""
+
+    requested_url: str
+    request_observation_id: str
+    header: FilingHeader
 
 
 @dataclass(frozen=True)
@@ -163,9 +214,9 @@ class HeldFiling:
 
 @dataclass(frozen=True)
 class ReasonCount:
-    """``unit`` is "row" for out-of-scope rows and "filing" for held filings."""
+    """``unit`` is "row", "filing", or "document", so that units are never mixed."""
 
-    reason: FilingReason
+    reason: FilingReason | DocumentReason
     unit: str
     count: int
 
@@ -183,6 +234,8 @@ class DiscoveryResult:
     configuration_fingerprint: str
     completed_request_metadata: tuple[CompletedRequestMetadata, ...] = ()
     out_of_scope_rows: tuple[OutOfScopeRow, ...] = ()
+    listings: tuple[DiscoveredListing, ...] = ()
+    headers: tuple[DiscoveredHeader, ...] = ()
 
     @property
     def held_filings(self) -> tuple[HeldFiling, ...]:
@@ -203,10 +256,18 @@ class DiscoveryResult:
 
     @property
     def counts_by_reason(self) -> tuple[ReasonCount, ...]:
-        """Count out-of-scope rows and held filings; a filing counts once per reason."""
+        """Count out-of-scope rows, held filings, and documents that have a reason.
+
+        A filing counts once for each of its reasons. A document has one reason.
+        """
         counts = Counter((row.reason, "row") for row in self.out_of_scope_rows)
         counts.update(
             (reason, "filing") for held in self.held_filings for reason in held.reasons
+        )
+        counts.update(
+            (document.reason, "document")
+            for document in self.documents
+            if document.reason is not None
         )
         return tuple(
             ReasonCount(reason, unit, count)
@@ -608,13 +669,11 @@ def _scope_row_identity(row: OutOfScopeRow) -> _RowIdentity:
 
 
 def _conflict_reasons(rows: list[_RowIdentity]) -> tuple[FilingReason, ...]:
-    """Compare rows of one accession. Names and paths may differ between CIKs."""
+    """Compare rows of one accession. Paths may differ between CIKs; names are not compared."""
     reasons: list[FilingReason] = []
     ciks = {row.cik for row in rows}
     if len({(row.cik, row.path_cik) for row in rows}) > len(ciks):
         reasons.append(FilingReason.ARCHIVE_PATH_CONFLICT)
-    if len({(row.cik, row.company_name) for row in rows}) > len(ciks):
-        reasons.append(FilingReason.COMPANY_NAME_CONFLICT)
     if len({row.filing_date for row in rows}) > 1:
         reasons.append(FilingReason.FILING_DATE_CONFLICT)
     if len({row.form_type for row in rows}) > 1:
@@ -622,21 +681,44 @@ def _conflict_reasons(rows: list[_RowIdentity]) -> tuple[FilingReason, ...]:
     return tuple(reasons)
 
 
+def _latest_rows_by_cik(
+    rows: list[DiscoveredFiling],
+    retrieved_at: Mapping[str, datetime | None],
+) -> dict[str, DiscoveredFiling]:
+    """Pick, for each CIK of one accession, the row from the latest source.
+
+    The latest source is the most recently retrieved master index, then the later
+    line in it. Equal retrieval times are ordered by request ID, which is arbitrary
+    but does not depend on input order.
+    """
+    def source_order(row: DiscoveredFiling) -> tuple[datetime, str, int]:
+        request_id = row.request_observation_ids[0]
+        line = row.candidate.provenance.record_location.removeprefix("line:")
+        return (
+            retrieved_at.get(request_id) or datetime.min.replace(tzinfo=UTC),
+            request_id,
+            int(line) if line.isdecimal() else 0,
+        )
+
+    return {
+        _filing_row_identity(row).cik: row for row in sorted(rows, key=source_order)
+    }
+
+
+def _retrieval_times(
+    requests: tuple[RequestObservation, ...],
+) -> dict[str, datetime | None]:
+    return {
+        request.observation_id: parse_utc_timestamp(request.retrieved_at)
+        for request in requests
+    }
+
+
+_FOLDER_CIK_RE = re.compile(r"/edgar/data/([0-9]{1,10})/")
+
+
 def _document_source_url(source_index_url: str, relative_path: str) -> str:
     return urljoin(source_index_url, relative_path)
-
-
-def _is_primary_document(
-    record: ParsedDocumentOccurrence,
-    filing_forms: set[str],
-) -> bool:
-    """Primary means sequence 1 with the filing's own form type."""
-    return (
-        record.index_row_sequence is not None
-        and record.index_row_sequence.lstrip("0") == "1"
-        and record.document_type is not None
-        and record.document_type.casefold() in filing_forms
-    )
 
 
 def _canonical_accession(value: str) -> str:
@@ -656,19 +738,11 @@ def _canonical_accession_key(value: object) -> str | None:
     return None
 
 
-def _issuer_cik_for_accession(
-    config: DiscoveryConfig,
-    accession: str,
-) -> str | None:
-    if not isinstance(config.issuer_cik_by_accession, Mapping):
-        return None
-    normalized = _canonical_accession_key(accession)
-    if normalized is None:
-        return None
-    for key, value in config.issuer_cik_by_accession.items():
-        if _canonical_accession_key(key) == normalized:
-            return value if isinstance(value, str) else None
-    return None
+def _issuer_ciks(config: DiscoveryConfig) -> dict[str | None, str]:
+    return {
+        _canonical_accession_key(accession): cik
+        for accession, cik in config.issuer_cik_by_accession.items()
+    }
 
 
 def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
@@ -721,6 +795,12 @@ def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
             row.record_location,
         ),
     ))
+    listings = tuple(sorted(
+        result.listings, key=lambda item: item.request_observation_id
+    ))
+    headers = tuple(sorted(
+        result.headers, key=lambda item: item.request_observation_id
+    ))
     completed_metadata = tuple(sorted(
         result.completed_request_metadata,
         key=lambda item: item.observation_id,
@@ -735,11 +815,18 @@ def _sort_result(result: DiscoveryResult) -> DiscoveryResult:
         completed_request_ids=completed,
         completed_request_metadata=completed_metadata,
         out_of_scope_rows=out_of_scope_rows,
+        listings=listings,
+        headers=headers,
     )
 
 
 _IDENTITY_ISSUE_CODES = frozenset(
-    {"CONFLICTING_FILING_METADATA", "DUPLICATE_FILING", "REGISTRANT_NAME_CHANGED"}
+    {
+        "CONFLICTING_FILING_METADATA",
+        "DUPLICATE_FILING",
+        "REGISTRANT_NAME_CHANGED",
+        "REGISTRANT_NAMES_DIFFER",
+    }
 )
 
 
@@ -750,6 +837,7 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
     held = {item.accession_number: item.reasons for item in result.held_filings}
     first_requests: dict[str, str] = {}
     seen_rows: set[_RowIdentity] = set()
+    rows_by_accession: dict[str, list[DiscoveredFiling]] = {}
     for filing in sorted(
         result.filings,
         key=lambda item: (
@@ -761,6 +849,7 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
         identity = _filing_row_identity(filing)
         request_id = filing.request_observation_ids[0]
         first_requests.setdefault(identity.accession_number, request_id)
+        rows_by_accession.setdefault(identity.accession_number, []).append(filing)
         if identity in seen_rows:
             warnings.append(_issue(
                 "DUPLICATE_FILING",
@@ -778,10 +867,27 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
             request_observation_id=first_requests[accession],
             raw_record=accession,
         ))
+    retrieved_at = _retrieval_times(result.requests)
     names_by_cik: dict[str, set[str]] = {}
-    for row in seen_rows:
-        if row.accession_number not in held:
-            names_by_cik.setdefault(row.cik, set()).add(row.company_name)
+    for accession, rows in rows_by_accession.items():
+        filing_names: dict[str, set[str]] = {}
+        for row in rows:
+            identity = _filing_row_identity(row)
+            filing_names.setdefault(identity.cik, set()).add(identity.company_name)
+        for cik, latest in _latest_rows_by_cik(rows, retrieved_at).items():
+            latest_name = _filing_row_identity(latest).company_name
+            if accession not in held:
+                names_by_cik.setdefault(cik, set()).add(latest_name)
+            if len(filing_names[cik]) > 1:
+                names = ", ".join(repr(name) for name in sorted(filing_names[cik]))
+                warnings.append(_issue(
+                    "REGISTRANT_NAMES_DIFFER",
+                    f"CIK {cik} has several names on this filing: {names}; "
+                    f"the latest source's name is {latest_name!r}.",
+                    "filing",
+                    request_observation_id=latest.request_observation_ids[0],
+                    raw_record=accession,
+                ))
     for cik, names in names_by_cik.items():
         if len(names) > 1:
             warnings.append(_issue(
@@ -791,6 +897,488 @@ def _with_identity_issues(result: DiscoveryResult) -> DiscoveryResult:
                 raw_record=cik,
             ))
     return replace(result, errors=tuple(errors), warnings=tuple(warnings))
+
+
+_COMBINATION_ISSUE_CODES = frozenset(
+    {
+        "DUPLICATE_HEADER_FILENAME",
+        "DUPLICATE_LISTED_FILENAME",
+        "FILES_NOT_IN_HEADER",
+        "FILE_NOT_LISTED",
+        "HEADER_CIKS_DIFFER",
+        "HEADER_DATE_DIFFERS",
+        "HEADER_FORM_CONFLICT",
+        "HEADER_PAGES_DISAGREE",
+        "INVALID_DOCUMENT_URL",
+        "LISTINGS_DISAGREE",
+        "MISSING_ACCESSION_INDEX",
+        "MISSING_EXHIBITS",
+        "MISSING_HEADER_PAGE",
+        "MISSING_PRIMARY_DOCUMENT",
+        "ORPHAN_ACCESSION_INDEX",
+        "ORPHAN_HEADER_PAGE",
+    }
+)
+
+
+def _cik_order(cik: str | None) -> tuple[bool, int]:
+    return (cik is None, int(cik or 0))
+
+
+def _header_cik(header: DiscoveredHeader) -> str | None:
+    """Return the CIK of the folder that a header page was requested from."""
+    match = _FOLDER_CIK_RE.search(header.requested_url)
+    return match.group(1) if match else None
+
+
+def _header_occurrence(
+    page: DiscoveredHeader,
+    entry: HeaderDocument,
+) -> ParsedDocumentOccurrence:
+    """Represent a header entry that has no listing row of its own."""
+    return ParsedDocumentOccurrence(
+        document_occurrence_id=entry.document_occurrence_id,
+        accession_number=page.header.accession_number,
+        document_order=entry.document_order,
+        index_row_sequence=entry.sequence,
+        filename=entry.filename or "",
+        relative_path=entry.filename or "",
+        document_type=entry.document_type,
+        description=entry.description,
+        size_bytes=None,
+        source_index_url=page.requested_url,
+        retrieval_state=RetrievalState.NOT_REQUESTED,
+        provenance=replace(
+            page.header.provenance, record_location=entry.record_location
+        ),
+    )
+
+
+class _FilingCombiner:
+    """Match one filing's listing and header page, and classify its documents."""
+
+    def __init__(
+        self,
+        accession: str,
+        rows: list[DiscoveredFiling],
+        listings: list[DiscoveredListing],
+        headers: list[DiscoveredHeader],
+        *,
+        filing_held: bool,
+        header_requested: bool,
+        discovered_at: str,
+    ) -> None:
+        self.accession = accession
+        self.rows = rows
+        # The lowest CIK's folder is used when several hold the same filing.
+        self.listings = sorted(
+            listings,
+            key=lambda item: (
+                _cik_order(item.cik), item.requested_url, item.request_observation_id
+            ),
+        )
+        self.headers = sorted(
+            headers,
+            key=lambda item: (
+                _cik_order(_header_cik(item)),
+                item.requested_url,
+                item.request_observation_id,
+            ),
+        )
+        self.header_requested = header_requested
+        self.discovered_at = discovered_at
+        self.errors: list[DiscoveryIssue] = []
+        self.warnings: list[DiscoveryIssue] = []
+        self.documents: list[DiscoveredDocument] = []
+        self.forms = {row.candidate.filing.form_type.casefold() for row in rows}
+        self.headers_agree = len({
+            item.header.provenance.source_artifact_sha256 for item in headers
+        }) <= 1
+        self.listings_agree = len({
+            tuple(sorted(row.relative_path for row in item.occurrences))
+            for item in listings
+        }) <= 1
+        self.page = self.headers[0] if headers and self.headers_agree else None
+        self.filing_reason = self._filing_reason(filing_held)
+
+    def _report(
+        self,
+        issues: list[DiscoveryIssue],
+        code: str,
+        message: str,
+        source: DiscoveredListing | DiscoveredHeader,
+        location: str = "$",
+    ) -> None:
+        issues.append(_issue(
+            code,
+            message,
+            location,
+            requested_url=source.requested_url,
+            request_observation_id=source.request_observation_id,
+            raw_record=self.accession,
+        ))
+
+    def _filing_reason(self, filing_held: bool) -> DocumentReason | None:
+        """Report filing-level problems; return the reason that holds every document."""
+        reasons: list[DocumentReason] = []
+        if not self.rows:
+            for listing in self.listings:
+                self._report(
+                    self.errors, "ORPHAN_ACCESSION_INDEX",
+                    "accession index has no matching discovered filing.", listing,
+                )
+            for page in self.headers:
+                self._report(
+                    self.errors, "ORPHAN_HEADER_PAGE",
+                    "header page has no matching discovered filing.", page,
+                )
+            reasons.append(DocumentReason.NO_MATCHING_FILING)
+        elif filing_held:
+            reasons.append(DocumentReason.FILING_HELD)
+        if not self.headers_agree:
+            self._report(
+                self.errors, "HEADER_PAGES_DISAGREE",
+                f"{len(self.headers)} header pages for this filing have different content.",
+                self.headers[0],
+            )
+            reasons.append(DocumentReason.HEADER_PAGES_DISAGREE)
+        if self.page is not None and self.rows and self._compare_header_with_rows():
+            reasons.append(DocumentReason.HEADER_FORM_CONFLICT)
+        if not self.listings_agree:
+            self._report(
+                self.errors, "LISTINGS_DISAGREE",
+                f"{len(self.listings)} listings for this filing name different files.",
+                self.listings[0],
+            )
+            reasons.append(DocumentReason.LISTINGS_DISAGREE)
+        return reasons[0] if reasons else None
+
+    def _compare_header_with_rows(self) -> bool:
+        """Compare header facts with the master rows; return whether the form differs."""
+        assert self.page is not None
+        header = self.page.header
+        dates = sorted({row.candidate.filing.filing_date for row in self.rows})
+        if header.filing_date is not None and header.filing_date not in dates:
+            self._report(
+                self.warnings, "HEADER_DATE_DIFFERS",
+                f"header date {header.filing_date} differs from master date "
+                f"{', '.join(dates)}; the master date is used.",
+                self.page,
+            )
+        master_ciks = {_filing_row_identity(row).cik for row in self.rows}
+        header_ciks = set(header.roles_by_cik)
+        if master_ciks != header_ciks:
+            only_header = ", ".join(sorted(header_ciks - master_ciks)) or "none"
+            only_master = ", ".join(sorted(master_ciks - header_ciks)) or "none"
+            self._report(
+                self.warnings, "HEADER_CIKS_DIFFER",
+                f"CIKs only in the header: {only_header}; only in the master index: "
+                f"{only_master}. Registrants still come from the master index.",
+                self.page,
+            )
+        if header.form_type.casefold() in self.forms:
+            return False
+        forms = sorted({row.candidate.filing.form_type for row in self.rows})
+        self._report(
+            self.errors, "HEADER_FORM_CONFLICT",
+            f"header form {header.form_type!r} differs from master form "
+            f"{', '.join(repr(form) for form in forms)}.",
+            self.page,
+        )
+        return True
+
+    def _roles(self, entries: tuple[HeaderDocument, ...]) -> dict[int, DocumentRole]:
+        possible_primary = [
+            entry.document_order
+            for entry in entries
+            if entry.sequence is not None
+            and entry.sequence.lstrip("0") == "1"
+            and entry.document_type is not None
+            and entry.document_type.casefold() in self.forms
+        ]
+        roles: dict[int, DocumentRole] = {}
+        for entry in entries:
+            if entry.document_type is None:
+                role = DocumentRole.UNCLASSIFIED
+            elif possible_primary == [entry.document_order]:
+                role = DocumentRole.PRIMARY
+            elif entry.document_type.casefold().startswith("ex-"):
+                role = DocumentRole.EXHIBIT_CANDIDATE
+            else:
+                role = DocumentRole.OTHER
+            roles[entry.document_order] = role
+        return roles
+
+    def _add(
+        self,
+        occurrence: ParsedDocumentOccurrence,
+        role: DocumentRole,
+        reason: DocumentReason | None,
+        sources: tuple[DiscoveredListing | DiscoveredHeader, ...],
+        entry: HeaderDocument | None = None,
+    ) -> None:
+        source_url: str | None = None
+        if occurrence.relative_path:
+            source_url = _document_source_url(
+                sources[0].requested_url, occurrence.relative_path
+            )
+            if not is_valid_http_url(source_url):
+                self._report(
+                    self.errors, "INVALID_DOCUMENT_URL",
+                    "derived document URL is not a valid absolute HTTP(S) URL.",
+                    sources[0], occurrence.provenance.record_location,
+                )
+                source_url = None
+        self.documents.append(DiscoveredDocument(
+            occurrence=occurrence,
+            role=role,
+            source_url=source_url,
+            request_observation_ids=tuple(
+                source.request_observation_id for source in sources
+            ),
+            discovered_at=self.discovered_at,
+            reason=self.filing_reason or reason,
+            header_record_location=entry.record_location if entry else None,
+        ))
+
+    def _unmatched_reason(self, filename: str) -> DocumentReason:
+        if filename in {
+            f"{self.accession}.txt",
+            f"{self.accession}-index.html",
+            f"{self.accession}-index-headers.html",
+        }:
+            return DocumentReason.SUBMISSION_FILE
+        if self.page is not None:
+            return DocumentReason.NOT_IN_HEADER
+        if self.header_requested:
+            return DocumentReason.HEADER_UNUSABLE
+        return DocumentReason.HEADER_NOT_SUPPLIED
+
+    def combine(self) -> None:
+        entries = self.page.header.documents if self.page is not None else ()
+        roles = self._roles(entries)
+        entries_by_name: dict[str, list[HeaderDocument]] = {}
+        for entry in entries:
+            if entry.filename is not None:
+                entries_by_name.setdefault(entry.filename, []).append(entry)
+        listings = self.listings[:1] if self.listings_agree else self.listings
+        listed_names: set[str] = set()
+        unlisted_in_header = 0
+        for listing in listings:
+            name_counts = Counter(row.relative_path for row in listing.occurrences)
+            listed_names.update(name_counts)
+            for name, count in name_counts.items():
+                if count > 1:
+                    self._report(
+                        self.warnings, "DUPLICATE_LISTED_FILENAME",
+                        f"filename {name!r} is listed {count} times.", listing,
+                    )
+            for row in listing.occurrences:
+                matches = entries_by_name.get(row.relative_path, [])
+                if name_counts[row.relative_path] > 1:
+                    self._add(
+                        row, DocumentRole.UNCLASSIFIED,
+                        DocumentReason.DUPLICATE_LISTED_FILENAME, (listing,),
+                    )
+                elif not matches:
+                    reason = self._unmatched_reason(row.relative_path)
+                    unlisted_in_header += reason == DocumentReason.NOT_IN_HEADER
+                    self._add(row, DocumentRole.UNCLASSIFIED, reason, (listing,))
+                elif len(matches) == 1:
+                    entry = matches[0]
+                    assert self.page is not None
+                    self._add(
+                        replace(
+                            row,
+                            index_row_sequence=entry.sequence,
+                            document_type=entry.document_type,
+                            description=entry.description,
+                        ),
+                        roles[entry.document_order],
+                        DocumentReason.HEADER_TYPE_MISSING
+                        if entry.document_type is None
+                        else None,
+                        (listing, self.page),
+                        entry,
+                    )
+                # Entries that repeat a filename are added from the header below.
+        self._add_unmatched_header_entries(entries_by_name, listed_names, roles)
+        self._report_filing_warnings(roles, unlisted_in_header)
+
+    def _add_unmatched_header_entries(
+        self,
+        entries_by_name: dict[str, list[HeaderDocument]],
+        listed_names: set[str],
+        roles: dict[int, DocumentRole],
+    ) -> None:
+        if self.page is None:
+            # Pages that disagree classify nothing, but files only they name are kept.
+            for page in self.headers:
+                for entry in page.header.documents:
+                    if entry.filename in listed_names:
+                        continue
+                    self._add(
+                        _header_occurrence(page, entry), DocumentRole.UNCLASSIFIED,
+                        DocumentReason.HEADER_PAGES_DISAGREE, (page,), entry,
+                    )
+            return
+        for name, entries in entries_by_name.items():
+            if len(entries) > 1:
+                self._report(
+                    self.errors, "DUPLICATE_HEADER_FILENAME",
+                    f"filename {name!r} is used by {len(entries)} header entries.",
+                    self.page,
+                )
+        for entry in self.page.header.documents:
+            if entry.filename is None:
+                reason = DocumentReason.INVALID_HEADER_ENTRY
+            elif len(entries_by_name[entry.filename]) > 1:
+                reason = DocumentReason.DUPLICATE_HEADER_FILENAME
+            elif entry.filename in listed_names:
+                continue
+            elif self.listings:
+                reason = DocumentReason.FILE_NOT_LISTED
+                self._report(
+                    self.errors, "FILE_NOT_LISTED",
+                    f"header file {entry.filename!r} is not in the listing.",
+                    self.page, entry.record_location,
+                )
+            elif entry.document_type is None:
+                reason = DocumentReason.HEADER_TYPE_MISSING
+            else:
+                reason = None
+            self._add(
+                _header_occurrence(self.page, entry),
+                roles[entry.document_order], reason, (self.page,), entry,
+            )
+
+    def _report_filing_warnings(
+        self, roles: dict[int, DocumentRole], unlisted_in_header: int
+    ) -> None:
+        if unlisted_in_header:
+            self._report(
+                self.warnings, "FILES_NOT_IN_HEADER",
+                f"{unlisted_in_header} listed files are not in the header page and stay "
+                "unclassified.",
+                self.listings[0],
+            )
+        if self.filing_reason is not None:
+            return
+        if self.page is None:
+            self._report(
+                self.warnings, "MISSING_HEADER_PAGE",
+                "no usable header page; the filing's documents stay unclassified.",
+                self.listings[0],
+            )
+            return
+        if not self.listings:
+            self._report(
+                self.warnings, "MISSING_ACCESSION_INDEX",
+                "no usable listing; the header page's documents are used unchecked.",
+                self.page,
+            )
+        if DocumentRole.PRIMARY not in roles.values():
+            self._report(
+                self.warnings, "MISSING_PRIMARY_DOCUMENT",
+                "no single document has sequence 1 and the filing's form type.", self.page,
+            )
+        if DocumentRole.EXHIBIT_CANDIDATE not in roles.values():
+            self._report(
+                self.warnings, "MISSING_EXHIBITS",
+                "the header page lists no exhibit candidates.", self.page,
+            )
+
+
+def _with_documents(result: DiscoveryResult) -> DiscoveryResult:
+    """Rebuild documents and their issues from the stored listings and headers.
+
+    Every lookup is by accession, so the work grows with the size of the input and
+    not with filings times documents. Rebuilding also makes the result independent
+    of the order in which rows, listings, and headers arrived.
+    """
+    rows: dict[str, list[DiscoveredFiling]] = {}
+    for filing in result.filings:
+        rows.setdefault(filing.candidate.filing.accession_number, []).append(filing)
+    listings: dict[str, list[DiscoveredListing]] = {}
+    headers: dict[str, list[DiscoveredHeader]] = {}
+    accession_by_request: dict[str, str] = {}
+    for listing in result.listings:
+        listings.setdefault(listing.accession_number, []).append(listing)
+        accession_by_request[listing.request_observation_id] = listing.accession_number
+    for page in result.headers:
+        accession = page.header.accession_number
+        headers.setdefault(accession, []).append(page)
+        accession_by_request[page.request_observation_id] = accession
+
+    metadata = {item.observation_id: item for item in result.completed_request_metadata}
+    requests_by_accession: dict[str, list[RequestObservation]] = {}
+    header_requested: set[str] = set()
+    for request in result.requests:
+        item = metadata[request.observation_id]
+        if item.kind == DiscoveryInputKind.MASTER_INDEX:
+            continue
+        accession = (
+            _canonical_accession(item.accession_number)
+            if item.accession_number is not None
+            else accession_by_request.get(request.observation_id)
+        )
+        if accession is None:
+            continue
+        requests_by_accession.setdefault(accession, []).append(request)
+        if item.kind == DiscoveryInputKind.HEADER_PAGE:
+            header_requested.add(accession)
+
+    filings: list[DiscoveredFiling] = []
+    for accession, filing_rows in rows.items():
+        requests = sorted(
+            requests_by_accession.get(accession, ()),
+            key=lambda request: (
+                metadata[request.observation_id].kind,
+                request.requested_url,
+                request.attempt_number,
+                request.observation_id,
+            ),
+        )
+        request_ids = tuple(request.observation_id for request in requests)
+        for row in filing_rows:
+            # The first ID is always the master-index request that produced the row.
+            combined = (row.request_observation_ids[0], *request_ids)
+            filings.append(replace(
+                row,
+                candidate=replace(
+                    row.candidate,
+                    filing=replace(row.candidate.filing, provenance_ids=combined),
+                ),
+                request_observation_ids=combined,
+            ))
+
+    held = {item.accession_number for item in result.held_filings}
+    errors = [item for item in result.errors if item.code not in _COMBINATION_ISSUE_CODES]
+    warnings = [
+        item for item in result.warnings if item.code not in _COMBINATION_ISSUE_CODES
+    ]
+    documents: list[DiscoveredDocument] = []
+    for accession in sorted(listings.keys() | headers.keys()):
+        combiner = _FilingCombiner(
+            accession,
+            rows.get(accession, []),
+            listings.get(accession, []),
+            headers.get(accession, []),
+            filing_held=accession in held,
+            header_requested=accession in header_requested,
+            discovered_at=result.discovery_timestamp,
+        )
+        combiner.combine()
+        documents.extend(combiner.documents)
+        errors.extend(combiner.errors)
+        warnings.extend(combiner.warnings)
+    return replace(
+        result,
+        filings=tuple(filings),
+        documents=tuple(documents),
+        errors=tuple(errors),
+        warnings=tuple(warnings),
+    )
 
 
 def _request_series_issues(
@@ -850,6 +1438,44 @@ def _request_series_issues(
     return tuple(issues)
 
 
+@dataclass(frozen=True)
+class _SourceIdentity:
+    sha256: str | None
+    source_id: str
+    source_path: str | None
+    accession_number: str | None
+
+
+def _sources_by_request(result: DiscoveryResult) -> dict[str, set[_SourceIdentity]]:
+    """Index the source identity of stored records by the request that gave them."""
+    sources: dict[str, set[_SourceIdentity]] = {}
+    for filing in result.filings:
+        provenance = filing.candidate.provenance
+        for request_id in filing.request_observation_ids[:1]:
+            sources.setdefault(request_id, set()).add(_SourceIdentity(
+                provenance.source_artifact_sha256,
+                provenance.source_id,
+                provenance.source_path,
+                None,
+            ))
+    for listing in result.listings:
+        sources.setdefault(listing.request_observation_id, set()).add(_SourceIdentity(
+            listing.source_artifact_sha256,
+            listing.source_id,
+            listing.source_path,
+            listing.accession_number,
+        ))
+    for page in result.headers:
+        provenance = page.header.provenance
+        sources.setdefault(page.request_observation_id, set()).add(_SourceIdentity(
+            provenance.source_artifact_sha256,
+            provenance.source_id,
+            provenance.source_path,
+            page.header.accession_number,
+        ))
+    return sources
+
+
 def _checkpoint_integrity_issues(
     previous: DiscoveryResult,
     config: DiscoveryConfig,
@@ -870,6 +1496,8 @@ def _checkpoint_integrity_issues(
         ("warnings", previous.warnings, DiscoveryIssue),
         ("errors", previous.errors, DiscoveryIssue),
         ("out_of_scope_rows", previous.out_of_scope_rows, OutOfScopeRow),
+        ("listings", previous.listings, DiscoveredListing),
+        ("headers", previous.headers, DiscoveredHeader),
     )
     for collection_name, collection, expected_type in collection_specs:
         if not isinstance(collection, tuple):
@@ -1047,6 +1675,7 @@ def _checkpoint_integrity_issues(
             "completed metadata has no request observation.",
             "$",
         ))
+    sources_by_request = _sources_by_request(previous)
     for observation_id in completed_ids:
         observation = request_by_id.get(observation_id)
         metadata = metadata_by_id.get(observation_id)
@@ -1071,7 +1700,7 @@ def _checkpoint_integrity_issues(
                 metadata.kind == DiscoveryInputKind.MASTER_INDEX
                 and metadata.accession_number is not None
             ) or (
-                metadata.kind == DiscoveryInputKind.ACCESSION_INDEX
+                metadata.kind != DiscoveryInputKind.MASTER_INDEX
                 and metadata.accession_number is None
             ):
                 issues.append(_issue(
@@ -1116,37 +1745,13 @@ def _checkpoint_integrity_issues(
                     "$",
                     request_observation_id=observation_id,
                 ))
-            source_hashes: set[str] = set()
-            source_ids: set[str] = set()
-            source_paths: set[str] = set()
-            accession_numbers: set[str] = set()
-            if metadata.kind == DiscoveryInputKind.MASTER_INDEX:
-                for filing in previous.filings:
-                    if observation_id in filing.request_observation_ids:
-                        source_hash = filing.candidate.provenance.source_artifact_sha256
-                        if source_hash is not None:
-                            source_hashes.add(source_hash)
-                        if filing.candidate.provenance.source_id:
-                            source_ids.add(filing.candidate.provenance.source_id)
-                        if filing.candidate.provenance.source_path:
-                            source_paths.add(filing.candidate.provenance.source_path)
-                        accession_numbers.add(
-                            filing.candidate.filing.accession_number
-                        )
-            elif metadata.kind == DiscoveryInputKind.ACCESSION_INDEX:
-                for document in previous.documents:
-                    if observation_id in document.request_observation_ids:
-                        source_hash = document.occurrence.provenance.source_artifact_sha256
-                        if source_hash is not None:
-                            source_hashes.add(source_hash)
-                        if document.occurrence.provenance.source_id:
-                            source_ids.add(document.occurrence.provenance.source_id)
-                        if document.occurrence.provenance.source_path:
-                            source_paths.add(document.occurrence.provenance.source_path)
-                        if document.occurrence.accession_number:
-                            accession_numbers.add(
-                                document.occurrence.accession_number
-                            )
+            sources = sources_by_request.get(observation_id, ())
+            source_hashes = {item.sha256 for item in sources if item.sha256 is not None}
+            source_ids = {item.source_id for item in sources if item.source_id}
+            source_paths = {item.source_path for item in sources if item.source_path}
+            accession_numbers = {
+                item.accession_number for item in sources if item.accession_number
+            }
             if (
                 metadata.source_artifact_sha256 is not None
                 and source_hashes
@@ -1167,7 +1772,7 @@ def _checkpoint_integrity_issues(
                 and source_paths
                 and metadata.source_path not in source_paths
             ) or (
-                metadata.kind == DiscoveryInputKind.ACCESSION_INDEX
+                metadata.kind != DiscoveryInputKind.MASTER_INDEX
                 and metadata.accession_number is not None
                 and accession_numbers
                 and _canonical_accession(metadata.accession_number)
@@ -1190,67 +1795,6 @@ def _checkpoint_integrity_issues(
     return tuple(issues)
 
 
-def _attach_accession_requests(
-    filings: list[DiscoveredFiling],
-    documents: list[DiscoveredDocument],
-) -> list[DiscoveredFiling]:
-    updated: list[DiscoveredFiling] = []
-    for filing in filings:
-        accession = filing.candidate.filing.accession_number
-        accession_request_ids = tuple(
-            document.request_observation_ids[0]
-            for document in documents
-            if document.occurrence.accession_number == accession
-        )
-        request_ids = tuple(dict.fromkeys(
-            (*filing.request_observation_ids, *accession_request_ids)
-        ))
-        if request_ids == filing.request_observation_ids:
-            updated.append(filing)
-            continue
-        candidate = replace(
-            filing.candidate,
-            filing=replace(
-                filing.candidate.filing,
-                provenance_ids=request_ids,
-            ),
-        )
-        updated.append(replace(
-            filing,
-            candidate=candidate,
-            request_observation_ids=request_ids,
-        ))
-    return updated
-
-
-def _attach_request_ids_to_accession(
-    filings: list[DiscoveredFiling],
-    accession: str,
-    request_ids: tuple[str, ...],
-) -> list[DiscoveredFiling]:
-    updated: list[DiscoveredFiling] = []
-    for filing in filings:
-        if filing.candidate.filing.accession_number != accession:
-            updated.append(filing)
-            continue
-        combined = tuple(dict.fromkeys(
-            (*filing.request_observation_ids, *request_ids)
-        ))
-        candidate = replace(
-            filing.candidate,
-            filing=replace(
-                filing.candidate.filing,
-                provenance_ids=combined,
-            ),
-        )
-        updated.append(replace(
-            filing,
-            candidate=candidate,
-            request_observation_ids=combined,
-        ))
-    return updated
-
-
 def discover_from_inputs(
     inputs: tuple[DiscoveryInput, ...] | list[DiscoveryInput],
     config: DiscoveryConfig,
@@ -1258,13 +1802,8 @@ def discover_from_inputs(
     completed_request_ids: tuple[str, ...] = (),
     completed_request_metadata: tuple[CompletedRequestMetadata, ...] = (),
     validate_request_series: bool = True,
-    known_filings: tuple[DiscoveredFiling, ...] = (),
 ) -> DiscoveryResult:
-    """Process explicit synthetic request outcomes without network access.
-
-    ``known_filings`` are previously discovered filings used only to match and
-    classify accession inventories; they are not repeated in the result.
-    """
+    """Process explicit request outcomes without network access."""
     errors = list(_config_issues(config))
     warnings: list[DiscoveryIssue] = []
     requests: list[RequestObservation] = []
@@ -1315,11 +1854,8 @@ def discover_from_inputs(
 
     filings: list[DiscoveredFiling] = []
     out_of_scope_rows: list[OutOfScopeRow] = []
-    filings_by_accession: dict[str, list[DiscoveredFiling]] = {}
-    for known in known_filings:
-        filings_by_accession.setdefault(
-            known.candidate.filing.accession_number, []
-        ).append(known)
+    issuer_ciks = _issuer_ciks(config)
+    filing_forms = set(_canonical_filing_forms(config))
     master_inputs = [
         (index, item)
         for index, item in enumerate(inputs)
@@ -1382,7 +1918,7 @@ def discover_from_inputs(
                     raw_record=candidate.raw_row,
                 ))
                 continue
-            if form not in {value.casefold() for value in config.filing_forms}:
+            if form not in filing_forms:
                 out_of_scope_rows.append(
                     replace(scope_row, reason=FilingReason.OUT_OF_SCOPE_FORM)
                 )
@@ -1396,7 +1932,7 @@ def discover_from_inputs(
                 ))
                 continue
             accession = candidate.filing.accession_number
-            issuer_cik = _issuer_cik_for_accession(config, accession)
+            issuer_cik = issuer_ciks.get(accession)
             filing = replace(
                 candidate.filing,
                 provenance_ids=(observation.observation_id,),
@@ -1408,27 +1944,23 @@ def discover_from_inputs(
                 discovered_at=config.discovery_timestamp,
             )
             filings.append(discovered)
-            filings_by_accession.setdefault(accession, []).append(discovered)
 
-    documents: list[DiscoveredDocument] = []
-    accession_inputs = [
-        (index, item)
-        for index, item in enumerate(inputs)
-        if item.kind == DiscoveryInputKind.ACCESSION_INDEX
-        and index in request_by_input
-    ]
-    for input_index, item in accession_inputs:
+    listings: list[DiscoveredListing] = []
+    headers: list[DiscoveredHeader] = []
+    for input_index, item in enumerate(inputs):
+        if input_index not in request_by_input or item.kind not in {
+            DiscoveryInputKind.ACCESSION_INDEX,
+            DiscoveryInputKind.HEADER_PAGE,
+        }:
+            continue
         observation = request_by_input[input_index]
+        is_listing = item.kind == DiscoveryInputKind.ACCESSION_INDEX
         if observation.outcome == RequestOutcome.FAILED:
-            if item.accession_number is not None:
-                filings = _attach_request_ids_to_accession(
-                    filings,
-                    _canonical_accession(item.accession_number),
-                    (observation.observation_id,),
-                )
             errors.append(_issue(
                 "REQUEST_FAILED",
-                "accession-index request failed.",
+                "accession-index request failed."
+                if is_listing
+                else "header-page request failed.",
                 "$",
                 requested_url=item.requested_url,
                 request_observation_id=observation.observation_id,
@@ -1436,116 +1968,56 @@ def discover_from_inputs(
             ))
             continue
         assert item.text is not None
-        source_id = item.source_id or f"sec-discovery:accession:{item.requested_url}"
-        parsed = parse_accession_index_json(
-            item.text,
-            source_id=source_id,
-            accession_number=item.accession_number,
-            source_path=item.source_path,
-            source_index_url=item.requested_url,
-        )
-        for parse_error in parsed.errors:
-            errors.append(_parser_issue(
-                parse_error,
-                requested_url=item.requested_url,
-                observation_id=observation.observation_id,
-            ))
-        for parse_warning in parsed.warnings:
-            warnings.append(_parser_issue(
-                parse_warning,
-                requested_url=item.requested_url,
-                observation_id=observation.observation_id,
-            ))
-        accession = item.accession_number or (
-            parsed.directory.name if parsed.directory is not None else None
-        )
-        if accession is not None:
-            accession = _canonical_accession(accession)
-            filings = _attach_request_ids_to_accession(
-                filings,
-                accession,
-                (observation.observation_id,),
+        if is_listing:
+            parsed = parse_accession_index_json(
+                item.text,
+                source_id=item.source_id or f"sec-discovery:accession:{item.requested_url}",
+                accession_number=item.accession_number,
+                source_path=item.source_path,
+                source_index_url=item.requested_url,
             )
-        candidate_filings = filings_by_accession.get(
-            accession if accession is not None else "", []
-        )
-        if not candidate_filings:
-            errors.append(_issue(
-                "ORPHAN_ACCESSION_INDEX",
-                "accession index has no matching discovered filing.",
-                "$",
-                requested_url=item.requested_url,
-                request_observation_id=observation.observation_id,
-            ))
-        filing_forms = {
-            filing.candidate.filing.form_type.casefold()
-            for filing in candidate_filings
-        }
-        for record in parsed.records:
-            role = (
-                DocumentRole.PRIMARY
-                if _is_primary_document(record, filing_forms)
-                else DocumentRole.EXHIBIT_CANDIDATE
-            )
-            source_url = _document_source_url(item.requested_url, record.relative_path)
-            if not is_valid_http_url(source_url):
-                errors.append(_issue(
-                    "INVALID_DOCUMENT_URL",
-                    "derived document URL is not a valid absolute HTTP(S) URL.",
-                    record.provenance.record_location,
+            if parsed.accession_number is not None:
+                metadata = completed_metadata[observation.observation_id]
+                listings.append(DiscoveredListing(
+                    accession_number=parsed.accession_number,
+                    cik=parsed.directory.cik if parsed.directory is not None else None,
                     requested_url=item.requested_url,
                     request_observation_id=observation.observation_id,
+                    source_id=item.source_id
+                    or f"sec-discovery:accession:{item.requested_url}",
+                    source_path=item.source_path,
+                    source_artifact_sha256=metadata.source_artifact_sha256,
+                    occurrences=parsed.records,
                 ))
-                source_url = None
-            documents.append(DiscoveredDocument(
-                occurrence=record,
-                role=role,
-                source_url=source_url,
-                request_observation_ids=(observation.observation_id,),
-                discovered_at=config.discovery_timestamp,
-            ))
-        if parsed.directory is not None and not any(
-            _is_primary_document(record, filing_forms)
-            for record in parsed.records
-        ):
-            warnings.append(_issue(
-                "MISSING_PRIMARY_DOCUMENT",
-                "no listed document has sequence 1 and the filing's form type.",
-                "$",
-                requested_url=item.requested_url,
-                request_observation_id=observation.observation_id,
-            ))
-        if not parsed.errors:
-            exhibit_count = sum(
-                1 for record in parsed.records
-                if not _is_primary_document(record, filing_forms)
+        else:
+            parsed = parse_filing_header_page(
+                item.text,
+                source_id=item.source_id or f"sec-discovery:header:{item.requested_url}",
+                accession_number=item.accession_number,
+                source_path=item.source_path,
             )
-            if exhibit_count == 0:
-                warnings.append(_issue(
-                    "MISSING_EXHIBITS",
-                    "accession inventory contains no exhibit candidates.",
-                    "$",
+            if parsed.header is not None:
+                headers.append(DiscoveredHeader(
                     requested_url=item.requested_url,
                     request_observation_id=observation.observation_id,
+                    header=parsed.header,
                 ))
-            filename_counts = Counter(record.filename for record in parsed.records)
-            for filename, count in filename_counts.items():
-                if count > 1:
-                    warnings.append(_issue(
-                        "DUPLICATE_EXHIBIT_FILENAME",
-                        f"filename {filename!r} occurs {count} times.",
-                        "$",
-                        requested_url=item.requested_url,
-                        request_observation_id=observation.observation_id,
-                    ))
+        for target, parse_issues in ((errors, parsed.errors), (warnings, parsed.warnings)):
+            target.extend(
+                _parser_issue(
+                    parse_issue,
+                    requested_url=item.requested_url,
+                    observation_id=observation.observation_id,
+                )
+                for parse_issue in parse_issues
+            )
 
-    filings = _attach_accession_requests(filings, documents)
     if validate_request_series:
         errors.extend(_request_series_issues(tuple(requests)))
 
     result = DiscoveryResult(
         filings=tuple(filings),
-        documents=tuple(documents),
+        documents=(),
         requests=tuple(requests),
         errors=tuple(errors),
         warnings=tuple(warnings),
@@ -1558,8 +2030,10 @@ def discover_from_inputs(
             for observation_id in sorted(completed_metadata)
         ),
         out_of_scope_rows=tuple(out_of_scope_rows),
+        listings=tuple(listings),
+        headers=tuple(headers),
     )
-    return _sort_result(_with_identity_issues(result))
+    return _sort_result(_with_documents(_with_identity_issues(result)))
 
 
 def resume_discovery(
@@ -1622,6 +2096,7 @@ def resume_discovery(
     previous_requests = {
         request.observation_id: request for request in previous.requests
     }
+    previous_completed = set(previous.completed_request_ids)
     previous_metadata = {
         metadata.observation_id: metadata
         for metadata in previous.completed_request_metadata
@@ -1632,7 +2107,7 @@ def resume_discovery(
             errors.append(issue)
             continue
         assert observation is not None
-        if observation.observation_id not in previous.completed_request_ids:
+        if observation.observation_id not in previous_completed:
             continue
         prior = previous_requests.get(observation.observation_id)
         if prior is not None and prior != observation:
@@ -1666,7 +2141,6 @@ def resume_discovery(
         completed_request_ids=previous.completed_request_ids,
         completed_request_metadata=previous.completed_request_metadata,
         validate_request_series=False,
-        known_filings=previous.filings,
     )
     requests_by_id = {
         request.observation_id: request for request in previous.requests
@@ -1683,29 +2157,11 @@ def resume_discovery(
             ))
         else:
             requests_by_id[request.observation_id] = request
-    filings = _attach_accession_requests(
-        [*previous.filings, *new_result.filings],
-        [*previous.documents, *new_result.documents],
-    )
-    for item in pending_inputs:
-        if (
-            item.kind == DiscoveryInputKind.ACCESSION_INDEX
-            and item.accession_number is not None
-        ):
-            observation_id = _observation_id(item, config)
-            if observation_id in previous.completed_request_ids or (
-                observation_id in new_result.completed_request_ids
-            ):
-                filings = _attach_request_ids_to_accession(
-                    filings,
-                    _canonical_accession(item.accession_number),
-                    (observation_id,),
-                )
     warnings = [*previous.warnings, *new_result.warnings]
     errors.extend(_request_series_issues(tuple(requests_by_id.values())))
-    return _sort_result(_with_identity_issues(DiscoveryResult(
-        filings=tuple(filings),
-        documents=(*previous.documents, *new_result.documents),
+    return _sort_result(_with_documents(_with_identity_issues(DiscoveryResult(
+        filings=(*previous.filings, *new_result.filings),
+        documents=(),
         requests=tuple(requests_by_id.values()),
         errors=tuple(errors + list(new_result.errors)),
         warnings=tuple(warnings),
@@ -1732,7 +2188,9 @@ def resume_discovery(
             *previous.out_of_scope_rows,
             *new_result.out_of_scope_rows,
         ),
-    )))
+        listings=(*previous.listings, *new_result.listings),
+        headers=(*previous.headers, *new_result.headers),
+    ))))
 
 
 def discovery_to_manifest(
@@ -1755,6 +2213,7 @@ def discovery_to_manifest(
 
     filings_by_accession: dict[str, Filing] = {}
     registrants: dict[str, FilingRegistrant] = {}
+    retrieved_at = _retrieval_times(result.requests)
     for accession, rows in sorted(
         rows_by_accession.items(),
         key=lambda entry: (entry[1][0].candidate.filing.filing_date, entry[0]),
@@ -1765,7 +2224,7 @@ def discovery_to_manifest(
             item.candidate.candidate_id,
         ))
         # Filings are visited oldest first, so the latest filing's name is kept.
-        for row in rows:
+        for row in _latest_rows_by_cik(rows, retrieved_at).values():
             registrants[row.candidate.registrant.registrant_id] = row.candidate.registrant
         filings_by_accession[accession] = replace(
             rows[0].candidate.filing,
@@ -1796,11 +2255,10 @@ def discovery_to_manifest(
                 document.occurrence.provenance.record_location,
             ))
             continue
-        document_type = document.occurrence.document_type
-        if document_type is None or not document_type.casefold().startswith("ex-"):
+        if document.reason is not None:
             issues.append(_issue(
-                "MANIFEST_NOT_AN_EXHIBIT",
-                "schema exhibit conversion requires an EX- document type.",
+                "MANIFEST_DOCUMENT_HELD",
+                f"held-back exhibit is not converted: {document.reason}.",
                 document.occurrence.provenance.record_location,
             ))
             continue

@@ -83,37 +83,18 @@ _DEFAULT_KNOWN_FORMS = frozenset(
         "sc 13g/a",
     }
 )
-_KNOWN_DOCUMENT_TYPES = frozenset(
-    {
-        "10-k",
-        "10-q",
-        "20-f",
-        "6-k",
-        "8-k",
-        "complete submission text file",
-        "ex-10.1",
-        "ex-10.2",
-        "ex-99.1",
-        "ex-101.def",
-        "ex-101.ins",
-        "ex-101.lab",
-        "ex-101.pre",
-        "ex-101.sch",
-        "graphic",
-        "xml",
-        "zip",
-    }
-)
 _CIK_RE = re.compile(r"^[0-9]{1,10}$")
 _ACCESSION_DIRECTORY_RE = re.compile(r"^[0-9]{18}$")
 _ACCESSION_NUMBER_RE = re.compile(r"^([0-9]{10})-([0-9]{2})-([0-9]{6})$")
 _ARCHIVE_PATH_RE = re.compile(
     r"edgar/data/([0-9]{1,10})/([0-9]{10}-[0-9]{2}-[0-9]{6})\.txt"
 )
+_LISTING_DIRECTORY_RE = re.compile(
+    r"/Archives/edgar/data/([0-9]{1,10})/([0-9]{18})"
+)
 _DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
 _COMPACT_DATE_RE = re.compile(r"([0-9]{4})([0-9]{2})([0-9]{2})")
 _SIZE_RE = re.compile(r"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$")
-_SEQUENCE_RE = re.compile(r"^[0-9]+$")
 _JSON_INTEGER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 _INVALID_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
@@ -161,11 +142,17 @@ class AccessionDirectoryMetadata:
     parent: str | None
     last_modified: str | None
     raw_metadata_json: str
+    cik: str | None = None
+    accession_number: str | None = None
 
 
 @dataclass(frozen=True)
 class ParsedDocumentOccurrence:
-    """An index-listed document; it is not an exhibit or retrieved-content record."""
+    """A listed document; it is not an exhibit or retrieved-content record.
+
+    A listing does not state ``index_row_sequence``, ``document_type``, or
+    ``description``. Discovery fills them in from the filing's header page.
+    """
 
     document_occurrence_id: str
     accession_number: str | None
@@ -188,6 +175,8 @@ class AccessionIndexParseResult:
     directory: AccessionDirectoryMetadata | None
     errors: tuple[ParseIssue, ...]
     warnings: tuple[ParseIssue, ...]
+    # Set only when the listing as a whole could be read.
+    accession_number: str | None = None
 
 
 @dataclass(frozen=True)
@@ -427,7 +416,7 @@ def parse_global_master_index(
         return MasterIndexParseResult((), tuple(errors), tuple(warnings))
 
     seen_rows: dict[tuple[str, ...], int] = {}
-    seen_accessions: dict[tuple[str, str], int] = {}
+    seen_accessions: dict[tuple[str, str], tuple[int, tuple[str, ...], str]] = {}
     header_seen = False
 
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
@@ -586,13 +575,17 @@ def parse_global_master_index(
         # One filing is listed once under each of its CIKs, so only a repeat under
         # the same CIK is a duplicate.
         accession_key = (archive_path.accession_number, _canonical_cik(cik))
+        row_without_name = (form_type, filing_date, filing_path)
         if accession_key in seen_accessions:
-            errors.append(
+            first_line, first_row, first_name = seen_accessions[accession_key]
+            # A company can be listed twice under different names; that is not an error.
+            only_name_differs = first_row == row_without_name and first_name != company_name
+            (warnings if only_name_differs else errors).append(
                 _issue(
                     "DUPLICATE_ACCESSION",
                     (
                         "accession also appears for this CIK on line "
-                        f"{seen_accessions[accession_key]}; "
+                        f"{first_line}; "
                         "both filing rows are retained."
                     ),
                     source_id,
@@ -602,7 +595,7 @@ def parse_global_master_index(
                 )
             )
         else:
-            seen_accessions[accession_key] = line_number
+            seen_accessions[accession_key] = (line_number, row_without_name, company_name)
 
         registrant = FilingRegistrant(
             registrant_id=_stable_id("registrant-cik", _canonical_cik(cik)),
@@ -779,7 +772,7 @@ def parse_accession_index_json(
     source_path: str | None = None,
     source_index_url: str | None = None,
 ) -> AccessionIndexParseResult:
-    """Parse a SEC-style accession-level ``index.json`` fixture."""
+    """Parse an accession folder's ``index.json`` as a plain file listing."""
     errors: list[ParseIssue] = []
     warnings: list[ParseIssue] = []
     records: list[ParsedDocumentOccurrence] = []
@@ -934,10 +927,10 @@ def parse_accession_index_json(
     )
     directory_parent = _directory_field(
         raw_directory,
-        "parent",
+        "parent-dir",
         source_id=source_id,
         source_path=source_path,
-        parser_location="$/directory/parent",
+        parser_location="$/directory/parent-dir",
         errors=errors,
     )
     directory_last_modified = _directory_field(
@@ -967,11 +960,24 @@ def parse_accession_index_json(
             )
         )
         return AccessionIndexParseResult((), None, tuple(errors), tuple(warnings))
+    directory_match = (
+        _LISTING_DIRECTORY_RE.fullmatch(directory_name)
+        if directory_name is not None
+        else None
+    )
+    directory_cik: str | None = None
+    directory_accession: str | None = None
+    if directory_match is not None and _valid_cik(directory_match.group(1)):
+        directory_accession = _parse_accession_number(directory_match.group(2))
+        if directory_accession is not None:
+            directory_cik = directory_match.group(1)
     directory = AccessionDirectoryMetadata(
         name=directory_name,
         parent=directory_parent,
         last_modified=directory_last_modified,
         raw_metadata_json=directory_metadata_json,
+        cik=directory_cik,
+        accession_number=directory_accession,
     )
 
     provided_accession = (
@@ -992,7 +998,6 @@ def parse_accession_index_json(
                 else repr(accession_number),
             )
         )
-    directory_accession = _parse_accession_number(directory_name)
     raw_directory_name = raw_directory.get("name")
     directory_identity_valid = (
         "name" not in raw_directory or isinstance(raw_directory_name, str)
@@ -1001,7 +1006,7 @@ def parse_accession_index_json(
         errors.append(
             _issue(
                 "INVALID_DIRECTORY_ACCESSION",
-                "directory.name must be an accession string when supplied.",
+                "directory.name must be a path string when supplied.",
                 source_id,
                 source_path,
                 "$/directory/name",
@@ -1012,7 +1017,7 @@ def parse_accession_index_json(
         errors.append(
             _issue(
                 "INVALID_DIRECTORY_ACCESSION",
-                "directory.name must be an 18-digit accession or canonical 10-2-6 value.",
+                "directory.name must be exactly /Archives/edgar/data/<CIK>/<18-digit accession>.",
                 source_id,
                 source_path,
                 "$/directory/name",
@@ -1046,7 +1051,7 @@ def parse_accession_index_json(
         errors.append(
             _issue(
                 "MISSING_ACCESSION_NUMBER",
-                "provide accession_number or a directory.name containing an accession.",
+                "provide accession_number or a directory.name path containing an accession.",
                 source_id,
                 source_path,
                 "$/directory/name",
@@ -1069,7 +1074,6 @@ def parse_accession_index_json(
         )
         return AccessionIndexParseResult((), directory, tuple(errors), tuple(warnings))
 
-    seen_sequences: dict[str, int] = {}
     for item_index, raw_item in enumerate(items):
         location = f"$/directory/item/{item_index}"
         if not isinstance(raw_item, dict):
@@ -1101,105 +1105,10 @@ def parse_accession_index_json(
             continue
         assert relative_path is not None
 
-        sequence_value = raw_item.get("sequence")
-        sequence: str | None = None
-        sequence_key: str | None = None
-        if sequence_value is not None:
-            if (
-                isinstance(sequence_value, str)
-                and _SEQUENCE_RE.fullmatch(sequence_value)
-                and sequence_value.lstrip("0")
-            ):
-                sequence = sequence_value
-                sequence_key = sequence_value.lstrip("0")
-            elif (
-                isinstance(sequence_value, _JsonNumber)
-                and _JSON_INTEGER_RE.fullmatch(sequence_value.token)
-                and sequence_value.token.isdigit()
-                and sequence_value.token.lstrip("0")
-            ):
-                sequence = sequence_value.token
-                sequence_key = sequence_value.token.lstrip("0")
-            else:
-                errors.append(
-                    _issue(
-                        "INVALID_SEQUENCE",
-                        (
-                            "sequence must be a positive integer or a digit string "
-                            "representing a positive integer."
-                        ),
-                        source_id,
-                        source_path,
-                        f"{location}/sequence",
-                        repr(sequence_value),
-                    )
-                )
-        if sequence_key is not None:
-            if sequence_key in seen_sequences:
-                errors.append(
-                    _issue(
-                        "DUPLICATE_SEQUENCE",
-                        (
-                            f"sequence duplicates the value first used by item "
-                            f"{seen_sequences[sequence_key]}."
-                        ),
-                        source_id,
-                        source_path,
-                        f"{location}/sequence",
-                        repr(sequence_value),
-                    )
-                )
-            else:
-                seen_sequences[sequence_key] = item_index
-
-        raw_type = raw_item.get("type")
-        document_type: str | None = None
-        if raw_type is not None:
-            if isinstance(raw_type, str) and raw_type.strip():
-                document_type = raw_type
-                if raw_type.casefold() not in _KNOWN_DOCUMENT_TYPES:
-                    warnings.append(
-                        _issue(
-                            "UNEXPECTED_DOCUMENT_TYPE",
-                            f"document type {raw_type!r} is retained without classification.",
-                            source_id,
-                            source_path,
-                            f"{location}/type",
-                            json.dumps(raw_type, ensure_ascii=True),
-                        )
-                    )
-            else:
-                errors.append(
-                    _issue(
-                        "INVALID_DOCUMENT_TYPE",
-                        "type must be a non-empty string when supplied.",
-                        source_id,
-                        source_path,
-                        f"{location}/type",
-                        repr(raw_type),
-                    )
-                )
-
-        raw_description = raw_item.get("description")
-        description: str | None = None
-        if raw_description is not None:
-            if isinstance(raw_description, str):
-                description = raw_description or None
-            else:
-                errors.append(
-                    _issue(
-                        "INVALID_DESCRIPTION",
-                        "description must be a string when supplied.",
-                        source_id,
-                        source_path,
-                        f"{location}/description",
-                        repr(raw_description),
-                    )
-                )
-
         raw_size = raw_item.get("size")
         size_bytes = None
-        if raw_size is not None:
+        # Real listings leave the size of submission files blank.
+        if raw_size is not None and raw_size != "":
             size_bytes = _parse_size(raw_size)
             if size_bytes is None:
                 errors.append(
@@ -1239,11 +1148,11 @@ def parse_accession_index_json(
                 ),
                 accession_number=resolved_accession,
                 document_order=item_index + 1,
-                index_row_sequence=sequence,
+                index_row_sequence=None,
                 filename=PurePosixPath(relative_path).name,
                 relative_path=relative_path,
-                document_type=document_type,
-                description=description,
+                document_type=None,
+                description=None,
                 size_bytes=size_bytes,
                 source_index_url=source_index_url,
                 retrieval_state=RetrievalState.NOT_REQUESTED,
@@ -1261,4 +1170,5 @@ def parse_accession_index_json(
         directory=directory,
         errors=tuple(errors),
         warnings=tuple(warnings),
+        accession_number=resolved_accession,
     )

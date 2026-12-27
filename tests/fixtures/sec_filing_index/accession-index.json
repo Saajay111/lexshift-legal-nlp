@@ -1,32 +1,26 @@
 {
   "directory": {
-    "name": "000000000125000001",
-    "parent": "/Archives/edgar/data/1",
+    "name": "/Archives/edgar/data/1/000000000125000001",
+    "parent-dir": "/Archives/edgar/data/1",
     "last-modified": "2025-01-03T11:24:00",
     "item": [
       {
         "name": "alpha-8k.htm",
-        "type": "8-K",
+        "type": "text.gif",
         "size": "1,024",
-        "last-modified": "2025-01-03T11:22:00",
-        "sequence": "1",
-        "description": "Synthetic current report"
+        "last-modified": "2025-01-03T11:22:00"
       },
       {
         "name": "exhibit.html",
-        "type": "EX-10.1",
+        "type": "text.gif",
         "size": "5,120",
-        "last-modified": "2025-01-03T11:22:30",
-        "sequence": "2",
-        "description": "Synthetic exhibit"
+        "last-modified": "2025-01-03T11:22:30"
       },
       {
         "name": "exhibit.html",
-        "type": "EX-10.2",
+        "type": "text.gif",
         "size": "5,120",
-        "last-modified": "2025-01-03T11:22:45",
-        "sequence": "3",
-        "description": "Synthetic exhibit"
+        "last-modified": "2025-01-03T11:22:45"
       },
       {
         "name": "attachment.bin"

@@ -37,6 +37,9 @@ read them. They show:
   filing's form type;
 - `FORMER CONFORMED NAME` lines, which are past names and not further parties.
 
+The user-supplied `SOURCES.md` first described `0001193125-24-100942` as having two
+filers. That line was corrected here: both blocks give the same CIK.
+
 In the header page and all three excerpts, the document with sequence 1 has the
 filing's submission type.
 
@@ -46,4 +49,9 @@ filing's submission type.
   document, or more than one party. The excerpts show these in plain tags only.
 - Two different companies that share the `FILER` role in one header.
 - An `index.json`, a header page, and a master row for the same filing.
+- A description containing `&`, so how SEC escapes it in a header page is assumed.
 - Any non-ASCII text.
+
+`tests/fixtures/sec_synthetic_filing/` fills these gaps, except non-ASCII text, with
+an invented matching set. It tests the code's rules and is not evidence of SEC's
+format.

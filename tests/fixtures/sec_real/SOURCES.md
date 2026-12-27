@@ -43,7 +43,7 @@ The files in header_excerpts/ are NOT byte-for-byte copies. Each is a full submi
 - Excerpt SHA-256: d1cbdf084d34948dbc6d568e84a3a08d5d539c063b7cf4b2242cb69077884b95
 
 ## header_excerpts/0001193125-24-100942.txt
-- Filing with two filers in its header
+- Filing whose header lists one CIK (1100663) in two FILER blocks
 - Source path: data/sgml/0001193125-24-100942.txt
 - Source SHA-256: c3d606bdacbe82b78c8493b9079436d6c08c4671659cdf86c331472ee0a32bf1
 - Excerpt SHA-256: bb393a7a044ad646b4c6006c9527c305ed23b5555de66b5408c72ed17dc56456

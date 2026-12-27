@@ -4,11 +4,13 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from sec_synthetic import header_document, header_page
 
 from lexshift.sec_discovery import (
     DiscoveryConfig,
     DiscoveryInput,
     DiscoveryInputKind,
+    DocumentReason,
     DocumentRole,
     FilingReason,
     ReasonCount,
@@ -24,6 +26,7 @@ MASTER_FIXTURE = (FIXTURE_DIR / "master.idx").read_text(encoding="utf-8")
 ACCESSION_FIXTURE = (FIXTURE_DIR / "accession-index.json").read_text(
     encoding="utf-8"
 )
+HEADER_FIXTURE = (FIXTURE_DIR / "header-page.html").read_text(encoding="utf-8")
 DISCOVERY_TIMESTAMP = "2025-02-01T12:00:00Z"
 ACCESSION = "0000000001-25-000001"
 MASTER_URL = "https://example.com/master.idx"
@@ -31,6 +34,7 @@ ACCESSION_URL = (
     "https://example.com/Archives/edgar/data/0000000001/"
     "000000000125000001/index.json"
 )
+HEADER_URL = ACCESSION_URL.replace("index.json", f"{ACCESSION}-index-headers.html")
 
 
 def _config(**updates: object) -> DiscoveryConfig:
@@ -78,6 +82,22 @@ def _accession_input(
     )
 
 
+def _header_input(
+    text: str = HEADER_FIXTURE,
+    *,
+    url: str = HEADER_URL,
+    accession_number: str | None = ACCESSION,
+) -> DiscoveryInput:
+    return DiscoveryInput(
+        kind=DiscoveryInputKind.HEADER_PAGE,
+        requested_url=url,
+        retrieved_at=DISCOVERY_TIMESTAMP,
+        text=text,
+        source_id="header-fixture",
+        accession_number=accession_number,
+    )
+
+
 def _master_text(
     *,
     cik: str = "0000000001",
@@ -98,7 +118,15 @@ def _master_text(
 
 
 def _index_json(*items: object, directory: str = "000000000125000001") -> str:
-    return json.dumps({"directory": {"name": directory, "item": list(items)}})
+    name = f"/Archives/edgar/data/1/{directory}"
+    return json.dumps({"directory": {"name": name, "item": list(items)}})
+
+
+def _request_ids_by_kind(result) -> tuple[str, ...]:
+    """Request IDs in the order in which a filing lists them."""
+    kinds = {item.observation_id: item.kind for item in result.completed_request_metadata}
+    order = list(DiscoveryInputKind)
+    return tuple(sorted(kinds, key=lambda value: order.index(kinds[value])))
 
 
 def _codes(result) -> set[str]:
@@ -111,17 +139,16 @@ def _warning_codes(result) -> set[str]:
 
 def test_valid_discovery_and_manifest_conversion() -> None:
     result = discover_from_inputs(
-        (_master_input(), _accession_input()),
+        (_master_input(), _accession_input(), _header_input()),
         _config(),
     )
 
-    assert not result.errors
+    assert result.errors == ()
+    assert result.warnings == ()
     assert len(result.filings) == 1
     assert result.filings[0].issuer_cik == "0000000001"
-    assert result.filings[0].candidate.filing.provenance_ids == (
-        result.requests[0].observation_id,
-        result.requests[1].observation_id,
-    )
+    assert len(result.requests) == 3
+    assert result.filings[0].candidate.filing.provenance_ids == _request_ids_by_kind(result)
     assert [document.role for document in result.documents] == [
         DocumentRole.PRIMARY,
         DocumentRole.EXHIBIT_CANDIDATE,
@@ -241,12 +268,55 @@ def test_company_with_several_filings_is_one_registrant_with_its_latest_name() -
         assert len(manifest.filings) == 3
 
 
+def test_two_names_for_one_cik_on_one_filing_warn_and_use_the_latest_source() -> None:
+    older = replace(
+        _rows_input(_row(name="Old Co"), url="https://example.com/z.idx"),
+        retrieved_at="2025-01-31T23:30:00-05:00",
+    )
+    # Earlier as text, but the later instant once the offsets are applied.
+    newer = replace(
+        _rows_input(_row(cik="0000000001", name="New Co"), url="https://example.com/a.idx"),
+        retrieved_at="2025-02-01T05:00:00Z",
+    )
+    for inputs in ((older, newer), (newer, older)):
+        result = discover_from_inputs(inputs, _config())
+        assert result.errors == ()
+        assert result.held_filings == ()
+        assert [issue.code for issue in result.warnings] == ["REGISTRANT_NAMES_DIFFER"]
+        assert "'New Co'" in result.warnings[0].message
+        assert "'Old Co'" in result.warnings[0].message
+        assert result.warnings[0].raw_record == ACCESSION
+        assert {item.candidate.registrant.name for item in result.filings} == {
+            "Old Co",
+            "New Co",
+        }
+
+        manifest, issues = discovery_to_manifest(result)
+        assert issues == ()
+        assert [item.name for item in manifest.registrants] == ["New Co"]
+        assert len(manifest.filings) == 1
+
+    resumed = resume_discovery(
+        discover_from_inputs((newer,), _config()), (older,), _config()
+    )
+    assert resumed == discover_from_inputs((older, newer), _config())
+
+
+def test_two_names_in_one_file_use_the_last_line() -> None:
+    names = [f"Name {number}" for number in range(11)]
+    result = discover_from_inputs(
+        (_rows_input(*(_row(name=name) for name in names)),), _config()
+    )
+    assert result.errors == ()
+    manifest, _ = discovery_to_manifest(result)
+    assert [item.name for item in manifest.registrants] == ["Name 10"]
+
+
 @pytest.mark.parametrize(
     ("second_row", "reasons"),
     [
         (_row(cik="2", form="10-K"), (FilingReason.FORM_TYPE_CONFLICT,)),
         (_row(cik="2", filed="2025-01-04"), (FilingReason.FILING_DATE_CONFLICT,)),
-        (_row(name="Other Co"), (FilingReason.COMPANY_NAME_CONFLICT,)),
         (
             _row().replace("edgar/data/1/", "edgar/data/7/"),
             (FilingReason.ARCHIVE_PATH_CONFLICT,),
@@ -265,7 +335,8 @@ def test_contradictory_rows_hold_the_filing_back_with_reasons(
 ) -> None:
     kept = _row(cik="5", name="Kept Co", accession="0000000005-25-000009")
     result = discover_from_inputs(
-        (_rows_input(_row(), second_row, kept), _accession_input()), _config()
+        (_rows_input(_row(), second_row, kept), _accession_input(), _header_input()),
+        _config(),
     )
 
     assert [(item.accession_number, item.reasons) for item in result.held_filings] == [
@@ -281,6 +352,8 @@ def test_contradictory_rows_hold_the_filing_back_with_reasons(
     held_counts = {item.reason: item.count for item in result.counts_by_reason
                    if item.unit == "filing"}
     assert held_counts == dict.fromkeys(reasons, 1)
+    assert {document.reason for document in result.documents} == {DocumentReason.FILING_HELD}
+    assert ReasonCount(DocumentReason.FILING_HELD, "document", 2) in result.counts_by_reason
 
     manifest, issues = discovery_to_manifest(result)
     assert [item.accession_number for item in manifest.filings] == ["0000000005-25-000009"]
@@ -395,10 +468,8 @@ def test_partial_accession_failure_and_missing_exhibits_are_preserved() -> None:
     result = discover_from_inputs((_master_input(), failed), _config())
     assert len(result.filings) == 1
     assert "REQUEST_FAILED" in _codes(result)
-    assert result.filings[0].request_observation_ids == (
-        result.requests[0].observation_id,
-        result.requests[1].observation_id,
-    )
+    assert len(result.requests) == 2
+    assert result.filings[0].request_observation_ids == _request_ids_by_kind(result)
     manifest, issues = discovery_to_manifest(result)
     assert not issues
     assert validate_sec_manifest(manifest) == []
@@ -406,11 +477,8 @@ def test_partial_accession_failure_and_missing_exhibits_are_preserved() -> None:
     missing = discover_from_inputs(
         (
             _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "filing.htm", "sequence": "1", "type": "8-K"}
-                )
-            ),
+            _accession_input(text=_index_json({"name": "filing.htm"})),
+            _header_input(header_page(header_document("8-K", "1", "filing.htm"))),
         ),
         _config(),
     )
@@ -444,7 +512,7 @@ def test_invalid_url_and_duplicate_exhibit_filenames_are_reported() -> None:
         ),
         _config(),
     )
-    assert "DUPLICATE_EXHIBIT_FILENAME" in _warning_codes(duplicate)
+    assert "DUPLICATE_LISTED_FILENAME" in _warning_codes(duplicate)
     assert len(duplicate.documents) == 3
     assert duplicate.documents[1].occurrence.document_occurrence_id != (
         duplicate.documents[2].occurrence.document_occurrence_id
@@ -455,10 +523,10 @@ def test_missing_sequence_prevents_manifest_exhibit_conversion() -> None:
     result = discover_from_inputs(
         (
             _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "filing.htm", "sequence": "1"},
-                    {"name": "exhibit.htm", "type": "EX-10.1"},
+            _header_input(
+                header_page(
+                    header_document("8-K", "1", "filing.htm"),
+                    header_document("EX-10.1", None, "exhibit.htm"),
                 )
             ),
         ),
@@ -473,11 +541,13 @@ def test_only_ex_typed_documents_become_manifest_exhibits() -> None:
     result = discover_from_inputs(
         (
             _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "main.htm", "sequence": "1"},
-                    {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"},
-                    {"name": "picture.jpg", "sequence": "3", "type": "GRAPHIC"},
+            _header_input(
+                header_page(
+                    header_document("8-K", "1", "main.htm"),
+                    header_document("EX-10.1", "2", "exhibit.htm"),
+                    header_document("GRAPHIC", "3", "picture.jpg"),
+                    header_document("COVER", "4", "cover.htm"),
+                    header_document("8-K", "5", "second.htm"),
                 )
             ),
         ),
@@ -485,19 +555,26 @@ def test_only_ex_typed_documents_become_manifest_exhibits() -> None:
     )
     manifest, issues = discovery_to_manifest(result)
     assert [item.filename for item in manifest.exhibits] == ["exhibit.htm"]
-    assert [issue.code for issue in issues] == ["MANIFEST_NOT_AN_EXHIBIT"] * 2
+    assert issues == ()
+    assert [document.role for document in result.documents] == [
+        DocumentRole.PRIMARY,
+        DocumentRole.EXHIBIT_CANDIDATE,
+        DocumentRole.OTHER,
+        DocumentRole.OTHER,
+        DocumentRole.OTHER,
+    ]
 
 
 def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
-    inputs = (_master_input(), _accession_input())
+    inputs = (_master_input(), _accession_input(), _header_input())
     first = discover_from_inputs(inputs, _config())
     second = discover_from_inputs(inputs, _config())
     assert first == second
 
     previous = discover_from_inputs((_master_input(),), _config())
-    resumed = resume_discovery(previous, (_accession_input(),), _config())
+    resumed = resume_discovery(previous, inputs[1:], _config())
     assert len(resumed.documents) == 2
-    assert len(resumed.filings[0].request_observation_ids) == 2
+    assert len(resumed.filings[0].request_observation_ids) == 3
     manifest, issues = discovery_to_manifest(resumed)
     assert not issues
     assert validate_sec_manifest(manifest) == []
@@ -507,9 +584,10 @@ def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
 
 
 def test_resume_classifies_documents_against_checkpoint_filings() -> None:
-    fresh = discover_from_inputs((_master_input(), _accession_input()), _config())
+    pending = (_accession_input(), _header_input())
+    fresh = discover_from_inputs((_master_input(), *pending), _config())
     previous = discover_from_inputs((_master_input(),), _config())
-    resumed = resume_discovery(previous, (_accession_input(),), _config())
+    resumed = resume_discovery(previous, pending, _config())
 
     assert [document.role for document in resumed.documents] == [
         DocumentRole.PRIMARY,
@@ -765,6 +843,8 @@ def test_resume_rejects_unhashable_completed_request_id() -> None:
     [
         ("filings", object()),
         ("documents", object()),
+        ("listings", object()),
+        ("headers", object()),
         ("completed_request_ids", object()),
         ("completed_request_metadata", object()),
         ("warnings", object()),
@@ -787,6 +867,8 @@ def test_resume_rejects_malformed_checkpoint_collection_members(
         ("requests", []),
         ("filings", []),
         ("documents", []),
+        ("listings", []),
+        ("headers", []),
         ("completed_request_ids", []),
         ("completed_request_metadata", []),
         ("warnings", []),
@@ -1137,7 +1219,7 @@ def test_resume_applies_filing_identity_rules_across_checkpoints() -> None:
     assert "DUPLICATE_FILING" in _warning_codes(duplicate)
     assert len(duplicate.filings) == 2
 
-    company_conflict = resume_discovery(
+    renamed = resume_discovery(
         previous,
         (
             _master_input(
@@ -1150,7 +1232,8 @@ def test_resume_applies_filing_identity_rules_across_checkpoints() -> None:
         ),
         _config(),
     )
-    assert "CONFLICTING_FILING_METADATA" in _codes(company_conflict)
+    assert "CONFLICTING_FILING_METADATA" not in _codes(renamed)
+    assert "REGISTRANT_NAMES_DIFFER" in _warning_codes(renamed)
 
     for changed_text in (
         _master_text(form="10-K"),
@@ -1372,7 +1455,7 @@ def test_malformed_issuer_mapping_key_is_structured() -> None:
 def test_successful_accession_requests_attach_provenance_before_parsing() -> None:
     for text, expected_code, expected_kind in (
         ("{", "MALFORMED_JSON", "error"),
-        (_index_json(), "MISSING_EXHIBITS", "warning"),
+        (_index_json(), "MISSING_HEADER_PAGE", "warning"),
         (
             _index_json(
                 {"name": "filing.htm", "sequence": "1"},
@@ -1390,37 +1473,33 @@ def test_successful_accession_requests_attach_provenance_before_parsing() -> Non
             assert expected_code in _codes(result)
         else:
             assert expected_code in _warning_codes(result)
-        assert result.filings[0].request_observation_ids == (
-            result.requests[0].observation_id,
-            result.requests[1].observation_id,
-        )
-        assert result.filings[0].candidate.filing.provenance_ids == (
-            result.requests[0].observation_id,
-            result.requests[1].observation_id,
-        )
+        request_ids = _request_ids_by_kind(result)
+        assert len(request_ids) == 2
+        assert result.filings[0].request_observation_ids == request_ids
+        assert result.filings[0].candidate.filing.provenance_ids == request_ids
 
 
 def test_primary_document_requires_sequence_one_and_the_filing_form_type() -> None:
-    def roles(*items: object) -> tuple[list[DocumentRole], set[str]]:
+    def roles(*documents: str) -> tuple[list[DocumentRole], set[str]]:
         result = discover_from_inputs(
-            (_master_input(), _accession_input(text=_index_json(*items))), _config()
+            (_master_input(), _header_input(header_page(*documents))), _config()
         )
         return [document.role for document in result.documents], _warning_codes(result)
 
-    exhibit = {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"}
-    found, warnings = roles({"name": "any.htm", "sequence": "01", "type": "8-k"}, exhibit)
+    exhibit = header_document("EX-10.1", "2", "exhibit.htm")
+    found, warnings = roles(header_document("8-k", "01", "any.htm"), exhibit)
     assert found == [DocumentRole.PRIMARY, DocumentRole.EXHIBIT_CANDIDATE]
     assert "MISSING_PRIMARY_DOCUMENT" not in warnings
 
-    for not_primary in (
-        {"name": "filing.htm", "sequence": "2", "type": "8-K"},
-        {"name": "filing.htm", "sequence": "1", "type": "10-K"},
-        {"name": "filing.htm", "sequence": "1"},
-        {"name": "filing.htm", "type": "8-K"},
-        {"name": "0000000001-25-000001.txt", "type": "8-K"},
+    for not_primary, role in (
+        (header_document("8-K", "2", "filing.htm"), DocumentRole.OTHER),
+        (header_document("10-K", "1", "filing.htm"), DocumentRole.OTHER),
+        (header_document("8-K", None, "filing.htm"), DocumentRole.OTHER),
+        (header_document(None, "1", "filing.htm"), DocumentRole.UNCLASSIFIED),
+        (header_document("EX-10.1", "1", "filing.htm"), DocumentRole.EXHIBIT_CANDIDATE),
     ):
         found, warnings = roles(not_primary)
-        assert found == [DocumentRole.EXHIBIT_CANDIDATE]
+        assert found == [role]
         assert "MISSING_PRIMARY_DOCUMENT" in warnings
 
 

@@ -29,6 +29,9 @@ MASTER_HEADER = "CIK|Company Name|Form Type|Date Filed|Filename"
 SEPARATOR = "-" * 80
 
 
+LISTING_DIRECTORY = "/Archives/edgar/data/1/000000000125000001"
+
+
 def _master_text(*rows: str) -> str:
     return "\n".join((MASTER_HEADER, SEPARATOR, *rows, ""))
 
@@ -46,7 +49,7 @@ def _master_row(
     return "|".join((cik, company, form, filing_date, path))
 
 
-def _index_json(*items: object, directory_name: str = "000000000125000001") -> str:
+def _index_json(*items: object, directory_name: str = LISTING_DIRECTORY) -> str:
     return json.dumps(
         {
             "directory": {
@@ -434,6 +437,17 @@ def test_one_accession_under_several_ciks_is_not_a_duplicate() -> None:
     assert [record.registrant.cik for record in result.records] == ["1", "2"]
 
 
+def test_name_only_difference_on_one_accession_is_a_warning() -> None:
+    result = parse_global_master_index(
+        _master_text(_master_row(company="Old Co"), _master_row(company="New Co")),
+        source_id="two-names",
+    )
+
+    assert result.errors == ()
+    assert [issue.code for issue in result.warnings] == ["DUPLICATE_ACCESSION"]
+    assert len(result.records) == 2
+
+
 def test_padded_cik_does_not_hide_a_duplicate_accession() -> None:
     result = parse_global_master_index(
         _master_text(
@@ -535,9 +549,12 @@ def test_accession_fixture_preserves_every_document_occurrence() -> None:
     assert len(result.records) == 4
     assert isinstance(result.records[0], ParsedDocumentOccurrence)
     assert result.directory is not None
-    assert result.directory.name == "000000000125000001"
+    assert result.directory.name == LISTING_DIRECTORY
+    assert result.directory.parent == "/Archives/edgar/data/1"
+    assert result.directory.cik == "1"
+    assert result.directory.accession_number == "0000000001-25-000001"
     assert result.records[0].accession_number == "0000000001-25-000001"
-    assert result.records[0].index_row_sequence == "1"
+    assert result.records[0].index_row_sequence is None
     assert result.records[0].document_order == 1
     assert result.records[0].filename == "alpha-8k.htm"
     assert result.records[0].size_bytes == 1024
@@ -557,7 +574,6 @@ def test_indexed_documents_with_identical_names_remain_distinct() -> None:
     assert documents[0].filename == documents[1].filename == "exhibit.html"
     assert documents[0].description == documents[1].description
     assert documents[0].document_occurrence_id != documents[1].document_occurrence_id
-    assert documents[0].index_row_sequence != documents[1].index_row_sequence
 
 
 def test_inventory_documents_are_not_labeled_as_exhibits() -> None:
@@ -568,7 +584,7 @@ def test_inventory_documents_are_not_labeled_as_exhibits() -> None:
 
     primary_document = result.records[0]
     assert isinstance(primary_document, ParsedDocumentOccurrence)
-    assert primary_document.document_type == "8-K"
+    assert primary_document.document_type is None
     assert not hasattr(primary_document, "agreement_family_id")
     assert not hasattr(primary_document, "content_version_id")
 
@@ -720,15 +736,71 @@ def test_http_and_https_source_index_urls_are_preserved(
     assert result.records[0].source_index_url == source_index_url
 
 
-def test_unknown_document_type_is_retained_with_warning() -> None:
+def test_real_listing_is_only_a_file_listing() -> None:
     result = parse_accession_index_json(
-        _index_json({"name": "future.bin", "type": "SYNTHETIC-FUTURE-TYPE"}),
-        source_id="unknown-document-type",
+        (REAL_DIR / "0001213900-24-004875-index.json").read_text(encoding="utf-8"),
+        source_id="real-listing",
+        accession_number="0001213900-24-004875",
     )
 
-    assert len(result.records) == 1
-    assert result.records[0].document_type == "SYNTHETIC-FUTURE-TYPE"
-    assert "UNEXPECTED_DOCUMENT_TYPE" in {issue.code for issue in result.warnings}
+    assert result.errors == ()
+    assert result.warnings == ()
+    assert result.directory is not None
+    assert result.directory.cik == "1648960"
+    assert result.directory.accession_number == "0001213900-24-004875"
+    assert result.directory.parent == "/Archives/edgar/data/1648960"
+    assert len(result.records) == 25
+    # Icon names stay in the raw metadata and never become a document type.
+    assert all("text.gif" not in (record.document_type or "") for record in result.records)
+    assert {record.document_type for record in result.records} == {None}
+    assert '"type":"text.gif"' in result.records[0].raw_metadata_json
+    sizes = {record.filename: record.size_bytes for record in result.records}
+    assert sizes["0001213900-24-004875.txt"] is None
+    assert sizes["ea191807-8k_datchat.htm"] == 47202
+
+
+def test_listing_never_supplies_type_sequence_or_description() -> None:
+    result = parse_accession_index_json(
+        _index_json(
+            {"name": "a.htm", "type": "EX-10.1", "sequence": "2", "description": "X"},
+            {"name": "b.htm", "type": 7, "sequence": "nonsense", "description": []},
+        ),
+        source_id="listing-only",
+    )
+
+    assert result.errors == ()
+    assert result.warnings == ()
+    for record in result.records:
+        assert record.document_type is None
+        assert record.index_row_sequence is None
+        assert record.description is None
+    assert '"type":"EX-10.1"' in result.records[0].raw_metadata_json
+
+
+@pytest.mark.parametrize(
+    "directory_name",
+    [
+        "000000000125000001",
+        "0000000001-25-000001",
+        "Archives/edgar/data/1/000000000125000001",
+        "/archives/edgar/data/1/000000000125000001",
+        "/Archives/edgar/data/1/000000000125000001/",
+        "/Archives/edgar/data/1/0000000001-25-000001",
+        "/Archives/edgar/data/0/000000000125000001",
+        "/Archives/edgar/data/12345678901/000000000125000001",
+        "/Archives/edgar/data/1/../1/000000000125000001",
+        "/Archives/edgar/data/1/000000000125000001\n",
+    ],
+)
+def test_only_the_real_directory_path_form_is_accepted(directory_name: str) -> None:
+    result = parse_accession_index_json(
+        _index_json({"name": "doc.htm"}, directory_name=directory_name),
+        source_id="directory-form",
+        accession_number="0000000001-25-000001",
+    )
+
+    assert result.records == ()
+    assert _error_codes(result) == {"INVALID_DIRECTORY_ACCESSION"}
 
 
 def test_empty_document_inventory_is_valid() -> None:
@@ -797,35 +869,6 @@ def test_null_directory_name_is_not_overridden_by_supplied_accession() -> None:
 
     assert result.records == ()
     assert "INVALID_DIRECTORY_ACCESSION" in _error_codes(result)
-
-
-@pytest.mark.parametrize(
-    "sequence",
-    ["-1", "nonsense", "0", -1, 0, 1.5],
-)
-def test_malformed_sequences_are_reported(sequence: object) -> None:
-    result = parse_accession_index_json(
-        _index_json({"name": "doc.htm", "sequence": sequence}),
-        source_id="malformed-sequence",
-    )
-
-    assert "INVALID_SEQUENCE" in _error_codes(result)
-    assert len(result.records) == 1
-    assert result.records[0].index_row_sequence is None
-
-
-def test_duplicate_sequences_are_reported_without_reordering_documents() -> None:
-    result = parse_accession_index_json(
-        _index_json(
-            {"name": "first.htm", "sequence": "01"},
-            {"name": "second.htm", "sequence": 1},
-        ),
-        source_id="duplicate-sequences",
-    )
-
-    assert "DUPLICATE_SEQUENCE" in _error_codes(result)
-    assert [record.document_order for record in result.records] == [1, 2]
-    assert [record.index_row_sequence for record in result.records] == ["01", "1"]
 
 
 def test_source_index_url_is_validated() -> None:
@@ -905,17 +948,17 @@ def test_document_occurrence_ids_include_source_artifact_content() -> None:
     ("directory_name", "accession_number", "expected_error"),
     [
         (
-            "000000000000000001",
+            "/Archives/edgar/data/1/000000000000000001",
             "0000000000-00-000001",
             "INVALID_DIRECTORY_ACCESSION",
         ),
         (
-            "000000000125000001",
+            LISTING_DIRECTORY,
             "0000000000-25-000001",
             "INVALID_ACCESSION_NUMBER",
         ),
         (
-            "000000000000000001",
+            "/Archives/edgar/data/1/000000000000000001",
             "0000000001-25-000001",
             "INVALID_DIRECTORY_ACCESSION",
         ),
@@ -937,18 +980,11 @@ def test_zero_cik_accession_identity_is_rejected(
 
 
 @pytest.mark.parametrize(
-    ("directory_name", "accession_number"),
-    [
-        ("000000000125000001", "0000000001-25-000001"),
-        ("0000000001-25-000001", "000000000125000001"),
-    ],
+    "accession_number", ["0000000001-25-000001", "000000000125000001"]
 )
-def test_dashed_and_undashed_accessions_reconcile(
-    directory_name: str,
-    accession_number: str,
-) -> None:
+def test_dashed_and_undashed_accessions_reconcile(accession_number: str) -> None:
     result = parse_accession_index_json(
-        _index_json({"name": "doc.htm"}, directory_name=directory_name),
+        _index_json({"name": "doc.htm"}),
         source_id="equivalent-accessions",
         accession_number=accession_number,
     )
@@ -1035,7 +1071,7 @@ def test_percent_encoded_unicode_control_characters_are_rejected() -> None:
     "text",
     [
         (
-            '{"directory":{"name":"000000000125000001","item":'
+            '{"directory":{"name":"/Archives/edgar/data/1/000000000125000001","item":'
             + "[" * 1100
             + "0"
             + "]" * 1100
@@ -1054,7 +1090,7 @@ def _index_json_nested_to(depth: int) -> str:
     # The root and directory objects account for the first two levels.
     arrays = depth - 2
     return (
-        '{"directory":{"name":"000000000125000001","item":[{"name":"doc.htm"}],"extra":'
+        '{"directory":{"name":"/Archives/edgar/data/1/000000000125000001","item":[{"name":"doc.htm"}],"extra":'
         + "[" * arrays
         + "]" * arrays
         + "}}"
@@ -1111,7 +1147,7 @@ def test_json_numeric_lexemes_are_preserved_exactly(
     expected: str,
 ) -> None:
     text = (
-        '{"directory":{"name":"000000000125000001","item":'
+        '{"directory":{"name":"/Archives/edgar/data/1/000000000125000001","item":'
         + '[{"name":"doc.htm","value":'
         + number
         + "}]}}"
@@ -1130,7 +1166,7 @@ def test_nonfinite_or_unsupported_json_numbers_return_structured_errors(
     number: str,
 ) -> None:
     text = (
-        '{"directory":{"name":"000000000125000001","item":'
+        '{"directory":{"name":"/Archives/edgar/data/1/000000000125000001","item":'
         f'[{{"name":"doc.htm","value":{number}}}]}}'
     )
     result = parse_accession_index_json(text, source_id="unsupported-number")
@@ -1145,7 +1181,7 @@ def test_json_canonicalization_preserves_precision_and_order_for_large_inventory
         for index in range(10_000)
     )
     text = (
-        '{"directory":{"name":"000000000125000001","item":['
+        '{"directory":{"name":"/Archives/edgar/data/1/000000000125000001","item":['
         + items
         + "]}}"
     )

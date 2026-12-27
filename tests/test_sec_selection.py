@@ -18,6 +18,7 @@ from lexshift.sec_selection import build_selection_set, validate_selection_set
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "sec_discovery"
 MASTER_FIXTURE = (FIXTURE_DIR / "master.idx").read_text(encoding="utf-8")
 ACCESSION_FIXTURE = (FIXTURE_DIR / "accession-index.json").read_text(encoding="utf-8")
+HEADER_FIXTURE = (FIXTURE_DIR / "header-page.html").read_text(encoding="utf-8")
 ACCESSION = "0000000001-25-000001"
 ACCESSION_TWO = "0000000002-25-000002"
 MASTER_URL = "https://www.sec.gov/Archives/edgar/data/master.idx"
@@ -38,6 +39,10 @@ def _accession_url(accession: str) -> str:
     return f"https://www.sec.gov/Archives/edgar/data/{cik}/{compact}/index.json"
 
 
+def _header_url(accession: str) -> str:
+    return _accession_url(accession).replace("index.json", f"{accession}-index-headers.html")
+
+
 def _single_manifest():
     result = discover_from_inputs(
         (
@@ -54,6 +59,14 @@ def _single_manifest():
                 "2025-02-01T12:00:00Z",
                 text=ACCESSION_FIXTURE,
                 source_id="accession-fixture",
+                accession_number=ACCESSION,
+            ),
+            DiscoveryInput(
+                DiscoveryInputKind.HEADER_PAGE,
+                _header_url(ACCESSION),
+                "2025-02-01T12:00:00Z",
+                text=HEADER_FIXTURE,
+                source_id="header-fixture",
                 accession_number=ACCESSION,
             ),
         ),
@@ -99,6 +112,19 @@ def _two_occurrence_manifest():
                     accession_number=accession,
                 )
                 for accession in (ACCESSION, ACCESSION_TWO)
+            ),
+            *(
+                DiscoveryInput(
+                    DiscoveryInputKind.HEADER_PAGE,
+                    _header_url(accession),
+                    "2025-02-01T12:00:00Z",
+                    text=HEADER_FIXTURE.replace(ACCESSION, accession)
+                    .replace("KEY:\t\t\t0000000001", f"KEY:\t\t\t{accession[:10]}")
+                    .replace("20250103", filed),
+                    source_id=f"header-{accession}",
+                    accession_number=accession,
+                )
+                for accession, filed in ((ACCESSION, "20250103"), (ACCESSION_TWO, "20250104"))
             ),
         ),
         _config(),
