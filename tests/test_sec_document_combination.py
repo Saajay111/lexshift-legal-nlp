@@ -505,6 +505,8 @@ def test_work_grows_in_step_with_the_number_of_filings() -> None:
         assert len(results[2].exhibits) == count
         return instructions
 
+    # Python 3.13 undercounts the first run, so one uncounted run warms up the code.
+    discover_resume_convert(1)
     step = 30
     small, medium, large = (discover_resume_convert(step * n) for n in (1, 2, 3))
     assert small > 0
