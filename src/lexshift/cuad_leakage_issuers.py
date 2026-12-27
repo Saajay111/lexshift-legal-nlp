@@ -83,7 +83,13 @@ def _name_reason(first: str, second: str) -> str | None:
     shared = len(os.path.commonprefix((first, second)))
     if shared >= _SHARED_START and shared == min(len(first), len(second)):
         return "one name starts with the other"
-    if SequenceMatcher(None, first, second, autojunk=False).ratio() >= _SIMILAR_SPELLING:
+    matcher = SequenceMatcher(None, first, second, autojunk=False)
+    # The first two are fast upper bounds of the ratio, so they only skip clear misses.
+    if (
+        matcher.real_quick_ratio() >= _SIMILAR_SPELLING
+        and matcher.quick_ratio() >= _SIMILAR_SPELLING
+        and matcher.ratio() >= _SIMILAR_SPELLING
+    ):
         return "similar spelling"
     if shared >= _SHARED_START:
         return "same first 6 or more letters"

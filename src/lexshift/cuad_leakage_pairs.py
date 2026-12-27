@@ -23,6 +23,7 @@ SEQUENCE_WORDS = 8
 BOILERPLATE_ISSUERS = 4
 SIMILARITY_PERCENT = 20
 SIMILARITY_MINIMUM = 50
+SENSITIVITY_PERCENTS = (10, SIMILARITY_PERCENT, 40)
 SAFETY_NET_PERCENT = 50
 NEAR_MISS_PERCENT = 10
 REFERENCE_CHARACTERS = 5_000
@@ -239,25 +240,30 @@ def _indexes_by(values: Sequence[str]) -> list[list[int]]:
     return list(places.values())
 
 
+def _marked_pairs(mask: np.ndarray) -> list[Pair]:
+    rows, columns = np.nonzero(np.triu(mask, 1))
+    return list(zip(rows.tolist(), columns.tolist(), strict=True))
+
+
+def similar_pairs(scores: SequenceScores, percent: int) -> list[Pair]:
+    """Return pairs that pass the similarity rule at a given percentage."""
+    smaller = np.minimum.outer(scores.distinctive, scores.distinctive)
+    return _marked_pairs(
+        (scores.shared_distinctive >= SIMILARITY_MINIMUM)
+        & at_least_percent(scores.shared_distinctive, percent, smaller)
+    )
+
+
 def find_candidates(
     contracts: Sequence[Contract], issuer_groups: Mapping[str, str]
 ) -> Candidates:
     """Apply the six candidate rules to contracts sorted in any fixed order."""
     groups = [issuer_groups[item.contract_id] for item in contracts]
     scores = compare_sequences([item.text for item in contracts], groups)
-    smaller = np.minimum.outer(scores.distinctive, scores.distinctive)
-    similar = (
-        (scores.shared_distinctive >= SIMILARITY_MINIMUM)
-        & at_least_percent(scores.shared_distinctive, SIMILARITY_PERCENT, smaller)
-    )
     smaller_total = np.minimum.outer(scores.total, scores.total)
     alike = (smaller_total > 0) & at_least_percent(
         scores.shared_total, SAFETY_NET_PERCENT, smaller_total
     )
-
-    def above_diagonal(mask: np.ndarray) -> set[Pair]:
-        rows, columns = np.nonzero(np.triu(mask, 1))
-        return set(zip(rows.tolist(), columns.tolist(), strict=True))
 
     found = {
         Rule.IDENTICAL: _pairs_within(
@@ -266,8 +272,8 @@ def find_candidates(
         Rule.ISSUER: _pairs_within(_indexes_by(groups)),
         Rule.EXHIBIT: _exhibit_pairs(contracts),
         Rule.REFERENCE: _reference_pairs(contracts),
-        Rule.SIMILARITY: above_diagonal(similar),
-        Rule.SAFETY_NET: above_diagonal(alike),
+        Rule.SIMILARITY: set(similar_pairs(scores, SIMILARITY_PERCENT)),
+        Rule.SAFETY_NET: set(_marked_pairs(alike)),
     }
     return Candidates(
         contract_ids=tuple(item.contract_id for item in contracts),
@@ -315,11 +321,7 @@ def choose_items(found: Candidates) -> list[LabelItem]:
         at_least_percent(scores.shared_distinctive, NEAR_MISS_PERCENT, smaller)
         & ~at_least_percent(scores.shared_distinctive, SIMILARITY_PERCENT, smaller)
     )
-    rows, columns = np.nonzero(np.triu(near, 1))
-    near_pairs = [
-        pair for pair in zip(rows.tolist(), columns.tolist(), strict=True)
-        if pair not in found.rules
-    ]
+    near_pairs = [pair for pair in _marked_pairs(near) if pair not in found.rules]
     near_pairs = chooser.sample(near_pairs, min(NEAR_MISSES, len(near_pairs)))
     used = set(near_pairs)
     closest: list[Pair] = []

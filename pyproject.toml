@@ -23,6 +23,7 @@ lexshift-convert-cuad = "lexshift.cuad_convert:main"
 lexshift-prepare-cuad = "lexshift.cuad_prepare:main"
 lexshift-align-cuad = "lexshift.cuad_align:main"
 lexshift-download-cuad-text = "lexshift.cuad_download:main"
+lexshift-cuad-leakage = "lexshift.cuad_leakage_cli:main"
 
 [project.optional-dependencies]
 data = [
