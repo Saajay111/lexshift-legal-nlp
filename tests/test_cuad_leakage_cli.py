@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -62,20 +63,14 @@ def test_steps_run_in_order_and_report_totals_only(run, capsys) -> None:
     run("pairs")
     printed = capsys.readouterr().out
     assert "30 candidate" in printed
+    assert "similarity: 30" in printed and "issuer: 0" in printed
+    assert "Inc" not in printed
     with pytest.raises(SystemExit, match="already exists"):
         run("pairs")
     with pytest.raises(SystemExit, match="still has"):
         run("report")
 
-    items = json.loads((out / "pairs.json").read_text(encoding="utf-8"))
-    second_ids = json.loads((out / "analysis.json").read_text(encoding="utf-8"))["second_labels"]
-    assert len(second_ids) == 30
-    owner, second = LabelStore(out / "labels_owner.csv"), LabelStore(out / "labels_second.csv")
-    for item in items:
-        label = "same_agreement" if item["source"] == "candidate" else "unrelated"
-        owner.save(item["item_id"], label)
-        if item["item_id"] in second_ids:
-            second.save(item["item_id"], label)
+    _label_everything(out)
 
     run("report")
     text = (out / "report.json").read_text(encoding="utf-8")
@@ -87,6 +82,90 @@ def test_steps_run_in_order_and_report_totals_only(run, capsys) -> None:
     assert report["sensitivity"]["20"] == {"pairs": 30, "labeled": 30, "leakage": 30}
     assert set(report["sensitivity"]) == {"10", "20", "40"}
     assert "Inc" not in text and "Orchard" not in text
+
+
+def _label_everything(out: Path, *, second: bool = True) -> None:
+    items = json.loads((out / "pairs.json").read_text(encoding="utf-8"))
+    second_ids = json.loads((out / "analysis.json").read_text(encoding="utf-8"))["second_labels"]
+    assert len(second_ids) == 30
+    stores = [(LabelStore(out / "labels_owner.csv"), {item["item_id"] for item in items})]
+    if second:
+        stores.append((LabelStore(out / "labels_second.csv"), set(second_ids)))
+    for store, wanted in stores:
+        for item in items:
+            if item["item_id"] in wanted:
+                store.save(
+                    item["item_id"],
+                    "same_agreement" if item["source"] == "candidate" else "unrelated",
+                )
+
+
+def test_status_counts_labels_without_results(run, capsys) -> None:
+    out = run("issuers")
+    _answer_issuers(out)
+    run("pairs")
+    LabelStore(out / "labels_owner.csv").save("001", "duplicate")
+    capsys.readouterr()
+    run("status")
+    printed = capsys.readouterr().out
+    total = len(json.loads((out / "pairs.json").read_text(encoding="utf-8")))
+    assert printed.splitlines() == [
+        f"Owner: 1 of {total} labeled, {total - 1} left.",
+        "Second labeler: 0 of 30 labeled, 30 left.",
+        "The results have not been seen.",
+    ]
+    assert not list(out.glob("report*")) and not (out / "label_lock.json").exists()
+
+
+def test_first_report_locks_the_labels_and_is_never_replaced(run, capsys) -> None:
+    out = run("issuers")
+    _answer_issuers(out)
+    run("pairs")
+    with pytest.raises(SystemExit, match="still has"):
+        run("report")
+    _label_everything(out, second=False)
+    with pytest.raises(SystemExit, match="second labeler has 30"):
+        run("report")
+    assert not (out / "label_lock.json").exists()
+
+    run("report", "--without-second")
+    lock = json.loads((out / "label_lock.json").read_text(encoding="utf-8"))
+    owner = out / "labels_owner.csv"
+    assert lock["labels_owner.csv"] == hashlib.sha256(owner.read_bytes()).hexdigest()
+    assert lock["labels_second.csv"] is None
+    assert lock["locked_at"].endswith("+00:00")
+    first = (out / "report.json").read_bytes()
+    assert json.loads(first)["provisional"] is True
+
+    run("report", "--without-second")
+    assert (out / "report.json").read_bytes() == first
+    assert not list(out.glob("report_labels_changed*"))
+
+    candidate = next(
+        item["item_id"]
+        for item in json.loads((out / "pairs.json").read_text(encoding="utf-8"))
+        if item["source"] == "candidate" and item["repeat_of"] is None
+    )
+    for number, label in ((1, "template"), (2, "unrelated")):
+        LabelStore(owner).save(candidate, label)
+        capsys.readouterr()
+        run("report", "--without-second")
+        assert "labels changed after results were seen" in capsys.readouterr().out
+        changed = json.loads(
+            (out / f"report_labels_changed_{number}.json").read_text(encoding="utf-8")
+        )
+        assert changed["note"] == "labels changed after results were seen"
+        assert changed["label_lock"] == lock
+        assert changed["labels_used"]["labels_owner.csv"] != lock["labels_owner.csv"]
+    assert (out / "report.json").read_bytes() == first
+    assert json.loads((out / "label_lock.json").read_text(encoding="utf-8")) == lock
+
+    capsys.readouterr()
+    run("status")
+    assert "results were seen" in capsys.readouterr().out.splitlines()[-1]
+    (out / "label_lock.json").unlink()
+    with pytest.raises(SystemExit, match="lock is missing"):
+        run("report", "--without-second")
 
 
 def test_changed_issuer_answers_after_pairing_are_noticed(run) -> None:
