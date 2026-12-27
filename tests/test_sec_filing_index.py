@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from lexshift.sec_filing_index import (
     parse_global_master_index,
 )
 from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
     Filing,
     RetrievalState,
     validate_filing,
@@ -38,7 +40,7 @@ def _master_row(
     form: str = "8-K",
     filing_date: str = "2025-01-03",
     path: str = (
-        "edgar/data/0000000001/000000000125000001/synthetic.htm"
+        "edgar/data/0000000001/0000000001-25-000001.txt"
     ),
 ) -> str:
     return "|".join((cik, company, form, filing_date, path))
@@ -117,7 +119,7 @@ def test_registrant_identity_normalizes_cik_padding_without_changing_source_valu
             _master_row(
                 cik="1",
                 path=(
-                    "edgar/data/1/000000000125000001/synthetic.htm"
+                    "edgar/data/1/0000000001-25-000001.txt"
                 ),
             )
         ),
@@ -159,7 +161,10 @@ def test_duplicate_master_rows_are_reported_but_not_merged() -> None:
     assert {"DUPLICATE_ROW", "DUPLICATE_ACCESSION"} <= _error_codes(result)
 
 
-@pytest.mark.parametrize("filing_date", ["2025-02-29", "01/03/2025", ""])
+@pytest.mark.parametrize(
+    "filing_date",
+    ["2025-02-29", "01/03/2025", "", "20250229", "2025013", "2025-0103"],
+)
 def test_invalid_or_missing_master_dates_are_actionable(filing_date: str) -> None:
     result = parse_global_master_index(
         _master_text(_master_row(filing_date=filing_date)),
@@ -215,13 +220,15 @@ def test_invalid_archive_path_is_reported_with_row_location() -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        "edgar/data/0000000001/000000000125000001/C:/secret.htm",
-        "edgar/data/0000000001:bad/000000000125000001/secret.htm",
-        "edgar/data/0000000001/000000000125000001/dir:part/secret.htm",
-        "edgar/data/0000000001/000000000125000001/secret:part.htm",
-        "edgar/data/0000000001/000000000125000001/C%3A/secret.htm",
-        "C:/secret.htm",
-        "edgar/data/0000000001/000000000125000001/dir/secret.htm",
+        "edgar/data/1/C:/0000000001-25-000001.txt",
+        "edgar/data/1:bad/0000000001-25-000001.txt",
+        "edgar/data/1/0000000001-25-000001:part.txt",
+        "edgar/data/1/C%3A/0000000001-25-000001.txt",
+        "C:/0000000001-25-000001.txt",
+        "edgar/data/1/dir/0000000001-25-000001.txt",
+        "edgar/data/1/0000000001-25-000001.txt/extra",
+        "//edgar/data/1/0000000001-25-000001.txt",
+        "edgar/data/../data/1/0000000001-25-000001.txt",
     ],
 )
 def test_master_archive_paths_reject_colons_drive_syntax_and_extra_parts(
@@ -236,26 +243,38 @@ def test_master_archive_paths_reject_colons_drive_syntax_and_extra_parts(
     assert "INVALID_ARCHIVE_PATH" in _error_codes(result)
 
 
-def test_master_archive_path_accepts_standard_and_archives_prefixed_paths() -> None:
-    for path in (
-        "edgar/data/0000000001/000000000125000001/filing.htm",
-        "/Archives/edgar/data/0000000001/000000000125000001/filing.htm",
-    ):
-        result = parse_global_master_index(
-            _master_text(_master_row(path=path)),
-            source_id="valid-master-path",
-        )
+@pytest.mark.parametrize(
+    "path",
+    [
+        "edgar/data/1/000000000125000001/filing.htm",
+        "/edgar/data/1/0000000001-25-000001.txt",
+        "/Archives/edgar/data/1/0000000001-25-000001.txt",
+        "EDGAR/data/1/0000000001-25-000001.txt",
+        "edgar/data/1/000000000125000001.txt",
+        "edgar/data/1/0000000001-25-000001.htm",
+        "edgar/data/1/0000000001-25-000001.txt.gz",
+        "edgar/data/12345678901/0000000001-25-000001.txt",
+        "edgar/data/0/0000000001-25-000001.txt",
+        "edgar/data/1/0000000000-25-000001.txt",
+    ],
+)
+def test_master_archive_paths_accept_only_the_real_submission_form(path: str) -> None:
+    result = parse_global_master_index(
+        _master_text(_master_row(path=path)), source_id="other-path-form"
+    )
 
-        assert not result.errors
-        assert len(result.records) == 1
+    assert result.records == ()
+    assert [issue.code for issue in result.errors] == ["INVALID_ARCHIVE_PATH"]
+    assert result.errors[0].raw_record is not None
 
 
 @pytest.mark.parametrize(
     "path",
     [
-        "edgar/data/0000000001/000000000125000001/doc%2f..%2foutside.htm",
-        "edgar/data/0000000001/000000000125000001/doc%3fquery",
-        "edgar/data/0000000001/000000000125000001/doc%23fragment",
+        "edgar/data/1/0000000001-25-000001%2f..%2foutside.txt",
+        "edgar/data/1/0000000001-25-000001.txt%3fquery",
+        "edgar/data/1/0000000001-25-000001.txt%23fragment",
+        "edgar/data/1/0000000001%2D25-000001.txt",
     ],
 )
 def test_master_index_rejects_encoded_path_controls(path: str) -> None:
@@ -268,19 +287,78 @@ def test_master_index_rejects_encoded_path_controls(path: str) -> None:
     assert "INVALID_ARCHIVE_PATH" in _error_codes(result)
 
 
-def test_path_cik_accession_prefix_inconsistency_is_rejected() -> None:
+def test_accession_prefix_can_differ_from_path_cik() -> None:
     result = parse_global_master_index(
-        _master_text(
-            _master_row(
-                path="edgar/data/0000000002/000000000125000001/synthetic.htm"
-            )
-        ),
-        source_id="path-prefix-mismatch",
+        _master_text(_master_row(cik="2", path="edgar/data/2/0000000001-25-000001.txt")),
+        source_id="filing-agent-prefix",
     )
 
-    assert not result.records
-    assert "INVALID_ARCHIVE_PATH" in _error_codes(result)
-    assert "prefix" in next(iter(result.errors)).message
+    assert result.errors == ()
+    assert result.warnings == ()
+    record = result.records[0]
+    assert record.path_cik == "2"
+    assert record.registrant.cik == "2"
+    assert record.filing.accession_number == "0000000001-25-000001"
+    assert record.filing.accession_prefix_cik == "0000000001"
+
+
+REAL_DIR = Path(__file__).parent / "fixtures" / "sec_real"
+
+
+@pytest.mark.parametrize(
+    ("name", "row_count", "first"),
+    [
+        (
+            "master.idx",
+            20,
+            ("1095785", "SAGE CAPITAL LP", "REGDEX", "1993-12-30", "9999999997-02-056978"),
+        ),
+        (
+            "master.20181231.idx",
+            10,
+            ("1000228", "HENRY SCHEIN INC", "4", "2018-12-31", "0001209191-18-064398"),
+        ),
+    ],
+)
+def test_real_master_index_samples_keep_every_row(
+    name: str, row_count: int, first: tuple[str, ...]
+) -> None:
+    text = (REAL_DIR / name).read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if re.match(r"[0-9]+\|", line)]
+    result = parse_global_master_index(text, source_id=name)
+
+    assert len(rows) == row_count
+    assert [record.raw_row for record in result.records] == rows
+    record = result.records[0]
+    assert (
+        record.registrant.cik,
+        record.registrant.name,
+        record.filing.form_type,
+        record.filing.filing_date,
+        record.filing.accession_number,
+    ) == first
+    assert result.errors == ()
+    assert {issue.code for issue in result.warnings} <= {"UNEXPECTED_FORM_TYPE"}
+    assert all(validate_filing(record.filing) == [] for record in result.records)
+
+
+def test_compact_master_date_is_stored_as_iso_and_kept_raw() -> None:
+    result = parse_global_master_index(
+        _master_text(_master_row(filing_date="20250103")), source_id="compact-date"
+    )
+
+    assert result.errors == ()
+    assert result.records[0].filing.filing_date == "2025-01-03"
+    assert result.records[0].raw_fields[3] == "20250103"
+
+
+def test_unknown_preamble_line_is_reported_without_losing_rows() -> None:
+    result = parse_global_master_index(
+        "Mystery Label: value\n" + _master_text(_master_row()), source_id="preamble"
+    )
+
+    assert [issue.code for issue in result.errors] == ["DATA_BEFORE_HEADER"]
+    assert len(result.records) == 1
 
 
 def test_row_registrant_cik_can_differ_from_path_prefix_without_inference() -> None:
@@ -343,6 +421,31 @@ def test_repeated_filing_accessions_remain_distinct_candidates() -> None:
     assert "DUPLICATE_ACCESSION" in _error_codes(result)
 
 
+def test_one_accession_under_several_ciks_is_not_a_duplicate() -> None:
+    result = parse_global_master_index(
+        _master_text(
+            _master_row(cik="1", path="edgar/data/1/0000000009-25-000001.txt"),
+            _master_row(cik="2", path="edgar/data/2/0000000009-25-000001.txt"),
+        ),
+        source_id="several-ciks",
+    )
+
+    assert result.errors == ()
+    assert [record.registrant.cik for record in result.records] == ["1", "2"]
+
+
+def test_padded_cik_does_not_hide_a_duplicate_accession() -> None:
+    result = parse_global_master_index(
+        _master_text(
+            _master_row(cik="1"),
+            _master_row(cik="0000000001"),
+        ),
+        source_id="padded-duplicate",
+    )
+
+    assert [issue.code for issue in result.errors] == ["DUPLICATE_ACCESSION"]
+
+
 def test_master_candidate_ids_are_deterministic_for_identical_input() -> None:
     text = _master_text(_master_row())
     first = parse_global_master_index(text, source_id="stable-master")
@@ -375,12 +478,12 @@ def test_master_candidate_ids_include_source_artifact_content() -> None:
     variant_a = _master_row(
         cik="0000000002",
         company="Synthetic Other A",
-        path="edgar/data/0000000002/000000000225000002/other.htm",
+        path="edgar/data/0000000002/0000000002-25-000002.txt",
     )
     variant_b = _master_row(
         cik="0000000002",
         company="Synthetic Other B",
-        path="edgar/data/0000000002/000000000225000002/other.htm",
+        path="edgar/data/0000000002/0000000002-25-000002.txt",
     )
     text_a = _master_text(target, variant_a)
     text_b = _master_text(target, variant_b)
@@ -904,7 +1007,7 @@ def test_malformed_percent_escapes_are_rejected_in_both_parsers(path: str) -> No
         _master_text(
             _master_row(
                 path=(
-                    "edgar/data/0000000001/000000000125000001/"
+                    "edgar/data/0000000001/0000000001-25-000001.txt"
                     + path
                 )
             )
@@ -945,6 +1048,52 @@ def test_json_numeric_overflow_and_nesting_return_errors(text: str) -> None:
 
     assert "MALFORMED_JSON" in _error_codes(result)
     assert result.records == ()
+
+
+def _index_json_nested_to(depth: int) -> str:
+    # The root and directory objects account for the first two levels.
+    arrays = depth - 2
+    return (
+        '{"directory":{"name":"000000000125000001","item":[{"name":"doc.htm"}],"extra":'
+        + "[" * arrays
+        + "]" * arrays
+        + "}}"
+    )
+
+
+def test_json_nesting_at_the_limit_is_parsed() -> None:
+    result = parse_accession_index_json(
+        _index_json_nested_to(MAX_JSON_NESTING), source_id="nesting-limit"
+    )
+
+    assert result.errors == ()
+    assert len(result.records) == 1
+
+
+def test_json_nesting_over_the_limit_is_rejected_before_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = _index_json_nested_to(MAX_JSON_NESTING + 1)
+
+    def unexpected_parse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the nesting limit must be enforced before parsing")
+
+    monkeypatch.setattr(json, "loads", unexpected_parse)
+    result = parse_accession_index_json(text, source_id="nesting-over-limit")
+
+    assert [issue.code for issue in result.errors] == ["MALFORMED_JSON"]
+    assert str(MAX_JSON_NESTING) in result.errors[0].message
+    assert result.records == ()
+
+
+def test_json_nesting_ignores_brackets_inside_strings() -> None:
+    note = '\\"[{' * (MAX_JSON_NESTING + 1)
+    result = parse_accession_index_json(
+        _index_json({"name": "doc.htm", "note": note}), source_id="bracket-text"
+    )
+
+    assert result.errors == ()
+    assert len(result.records) == 1
 
 
 @pytest.mark.parametrize(

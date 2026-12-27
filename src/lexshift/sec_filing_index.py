@@ -14,26 +14,28 @@ from typing import Any
 from urllib.parse import unquote
 
 from lexshift.sec_schema import (
+    MAX_JSON_NESTING,
     Filing,
     FilingRegistrant,
     RetrievalState,
     is_valid_http_url,
+    json_nesting_exceeds_limit,
 )
 
 PARSER_NAME = "lexshift-sec-filing-index"
-PARSER_VERSION = "0.3.2"
+PARSER_VERSION = "0.4.0"
 
-_MASTER_HEADER = (
-    "cik",
-    "company name",
-    "form type",
-    "date filed",
-    "filename",
+_MASTER_HEADER_PREFIX = ("cik", "company name", "form type", "date filed")
+# Quarterly indexes use "Filename"; daily indexes use "File Name".
+_MASTER_HEADERS = frozenset(
+    (*_MASTER_HEADER_PREFIX, path_column) for path_column in ("filename", "file name")
 )
 _MASTER_PREAMBLE_LABELS = (
     "description:",
     "last data received:",
     "comments:",
+    "anonymous ftp:",
+    "cloud http:",
 )
 _DEFAULT_KNOWN_FORMS = frozenset(
     {
@@ -105,7 +107,11 @@ _KNOWN_DOCUMENT_TYPES = frozenset(
 _CIK_RE = re.compile(r"^[0-9]{1,10}$")
 _ACCESSION_DIRECTORY_RE = re.compile(r"^[0-9]{18}$")
 _ACCESSION_NUMBER_RE = re.compile(r"^([0-9]{10})-([0-9]{2})-([0-9]{6})$")
-_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_ARCHIVE_PATH_RE = re.compile(
+    r"edgar/data/([0-9]{1,10})/([0-9]{10}-[0-9]{2}-[0-9]{6})\.txt"
+)
+_DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
+_COMPACT_DATE_RE = re.compile(r"([0-9]{4})([0-9]{2})([0-9]{2})")
 _SIZE_RE = re.compile(r"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$")
 _SEQUENCE_RE = re.compile(r"^[0-9]+$")
 _JSON_INTEGER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
@@ -318,50 +324,31 @@ def _parse_archive_path(value: str) -> tuple[_ArchivePath | None, str | None]:
     if value.startswith("//"):
         return None, "network-relative archive paths are not supported."
 
-    path_value, path_error = _decode_and_validate_path(value)
+    _, path_error = _decode_and_validate_path(value)
     if path_error is not None:
         return None, path_error
-    assert path_value is not None
-    path_value = path_value[1:] if path_value.startswith("/") else path_value
-    parts = path_value.split("/")
-    if parts and parts[0].casefold() == "archives":
-        parts = parts[1:]
-    if len(parts) != 5 or [part.casefold() for part in parts[:2]] != [
-        "edgar",
-        "data",
-    ]:
-        return (
-            None,
-            "expected exactly edgar/data/<CIK>/<18-digit accession>/<filename>.",
-        )
-
-    path_cik, accession_directory = parts[2], parts[3]
+    match = _ARCHIVE_PATH_RE.fullmatch(value)
+    if match is None:
+        return None, "expected exactly edgar/data/<CIK>/<accession>.txt."
+    path_cik, accession_number = match.groups()
     if not _valid_cik(path_cik):
-        return None, "archive path CIK must contain 1 through 10 digits and be non-zero."
-    if not _ACCESSION_DIRECTORY_RE.fullmatch(accession_directory):
-        return None, "archive accession directory must contain exactly 18 digits."
-    if not _valid_cik(accession_directory[:10]):
-        return None, "archive accession directory must begin with a non-zero CIK."
-    if _normalized_digits(path_cik) != _normalized_digits(accession_directory[:10]):
-        return None, "archive path CIK conflicts with the accession directory prefix."
-
-    return (
-        _ArchivePath(
-            accession_number=_format_accession(accession_directory),
-            path_cik=path_cik,
-        ),
-        None,
-    )
+        return None, "archive path CIK must be non-zero."
+    if _parse_accession_number(accession_number) is None:
+        return None, "archive path accession must begin with a non-zero CIK."
+    return _ArchivePath(accession_number=accession_number, path_cik=path_cik), None
 
 
-def _valid_date(value: str) -> bool:
-    if not _DATE_RE.fullmatch(value):
-        return False
+def _parse_master_date(value: str) -> str | None:
+    """Return an ISO date from YYYY-MM-DD (quarterly) or YYYYMMDD (daily) text."""
+    match = _DATE_RE.fullmatch(value) or _COMPACT_DATE_RE.fullmatch(value)
+    if match is None:
+        return None
+    iso_date = "-".join(match.groups())
     try:
-        date.fromisoformat(value)
+        date.fromisoformat(iso_date)
     except ValueError:
-        return False
-    return True
+        return None
+    return iso_date
 
 
 def parse_global_master_index(
@@ -440,7 +427,7 @@ def parse_global_master_index(
         return MasterIndexParseResult((), tuple(errors), tuple(warnings))
 
     seen_rows: dict[tuple[str, ...], int] = {}
-    seen_accessions: dict[str, int] = {}
+    seen_accessions: dict[tuple[str, str], int] = {}
     header_seen = False
 
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
@@ -450,7 +437,7 @@ def parse_global_master_index(
         if re.fullmatch(r"-{3,}", line):
             continue
         fields = tuple(part.strip() for part in raw_line.split("|"))
-        if tuple(part.casefold() for part in fields) == _MASTER_HEADER:
+        if tuple(part.casefold() for part in fields) in _MASTER_HEADERS:
             header_seen = True
             continue
 
@@ -499,7 +486,7 @@ def parse_global_master_index(
         else:
             seen_rows[fields] = line_number
 
-        cik, company_name, form_type, filing_date, filing_path = fields
+        cik, company_name, form_type, raw_filing_date, filing_path = fields
         row_errors: list[ParseIssue] = []
         if not _valid_cik(cik):
             row_errors.append(
@@ -537,11 +524,12 @@ def parse_global_master_index(
                     raw_line,
                 )
             )
-        if not _valid_date(filing_date):
+        filing_date = _parse_master_date(raw_filing_date)
+        if filing_date is None:
             row_errors.append(
                 _issue(
                     "INVALID_FILING_DATE",
-                    "filing date must be a valid YYYY-MM-DD calendar date.",
+                    "filing date must be a valid YYYY-MM-DD or YYYYMMDD calendar date.",
                     source_id,
                     source_path,
                     f"line:{line_number}",
@@ -565,7 +553,7 @@ def parse_global_master_index(
         if row_errors:
             errors.extend(row_errors)
             continue
-        assert archive_path is not None
+        assert archive_path is not None and filing_date is not None
 
         if _normalized_digits(cik) != _normalized_digits(archive_path.path_cik):
             warnings.append(
@@ -595,13 +583,16 @@ def parse_global_master_index(
                     raw_line,
                 )
             )
-        if archive_path.accession_number in seen_accessions:
+        # One filing is listed once under each of its CIKs, so only a repeat under
+        # the same CIK is a duplicate.
+        accession_key = (archive_path.accession_number, _canonical_cik(cik))
+        if accession_key in seen_accessions:
             errors.append(
                 _issue(
                     "DUPLICATE_ACCESSION",
                     (
-                        "accession also appears on line "
-                        f"{seen_accessions[archive_path.accession_number]}; "
+                        "accession also appears for this CIK on line "
+                        f"{seen_accessions[accession_key]}; "
                         "both filing rows are retained."
                     ),
                     source_id,
@@ -611,7 +602,7 @@ def parse_global_master_index(
                 )
             )
         else:
-            seen_accessions[archive_path.accession_number] = line_number
+            seen_accessions[accession_key] = line_number
 
         registrant = FilingRegistrant(
             registrant_id=_stable_id("registrant-cik", _canonical_cik(cik)),
@@ -847,6 +838,18 @@ def parse_accession_index_json(
             _issue(
                 "INVALID_INPUT_ENCODING",
                 "accession index text must be representable as UTF-8.",
+                source_id,
+                source_path,
+                "$",
+            )
+        )
+        return AccessionIndexParseResult((), None, tuple(errors), tuple(warnings))
+
+    if json_nesting_exceeds_limit(text):
+        errors.append(
+            _issue(
+                "MALFORMED_JSON",
+                f"JSON nesting exceeds {MAX_JSON_NESTING} levels.",
                 source_id,
                 source_path,
                 "$",

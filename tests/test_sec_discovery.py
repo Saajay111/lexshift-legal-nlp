@@ -10,6 +10,8 @@ from lexshift.sec_discovery import (
     DiscoveryInput,
     DiscoveryInputKind,
     DocumentRole,
+    FilingReason,
+    ReasonCount,
     discover_from_inputs,
     discovery_to_manifest,
     resume_discovery,
@@ -82,7 +84,7 @@ def _master_text(
     form: str = "8-K",
     filing_date: str = "2025-01-03",
     path: str = (
-        "edgar/data/0000000001/000000000125000001/filing.htm"
+        "edgar/data/0000000001/0000000001-25-000001.txt"
     ),
 ) -> str:
     return "\n".join(
@@ -159,12 +161,204 @@ def test_duplicate_and_conflicting_filing_metadata_are_reported() -> None:
     assert "CONFLICTING_FILING_METADATA" in _codes(conflict)
 
 
+def _rows_input(*rows: str, url: str = MASTER_URL) -> DiscoveryInput:
+    header = "CIK|Company Name|Form Type|Date Filed|Filename"
+    return _master_input(text="\n".join((header, *rows, "")), url=url)
+
+
+def _row(
+    cik: str = "1",
+    name: str = "A Co",
+    form: str = "8-K",
+    filed: str = "2025-01-03",
+    accession: str = ACCESSION,
+) -> str:
+    return f"{cik}|{name}|{form}|{filed}|edgar/data/{cik}/{accession}.txt"
+
+
+def test_one_filing_under_several_ciks_keeps_rows_and_every_registrant() -> None:
+    rows = (_row(cik="22", name="B Co"), _row(cik="3", name="A Co"))
+    result = discover_from_inputs((_rows_input(*rows),), _config())
+
+    assert result.errors == ()
+    assert result.warnings == ()
+    assert result.held_filings == ()
+    assert {item.candidate.raw_row for item in result.filings} == set(rows)
+
+    manifest, issues = discovery_to_manifest(result)
+    assert issues == ()
+    assert len(manifest.filings) == 1
+    names = {item.registrant_id: item.name for item in manifest.registrants}
+    assert [names[value] for value in manifest.filings[0].registrant_ids] == ["A Co", "B Co"]
+
+
+def test_real_quarterly_sample_joins_the_filing_listed_under_two_ciks() -> None:
+    text = (Path(__file__).parent / "fixtures" / "sec_real" / "master.idx").read_text(
+        encoding="utf-8"
+    )
+    config = _config(
+        start_date=date(1993, 10, 1),
+        end_date=date(1993, 12, 31),
+        filing_forms=("10-k", "10-k/a", "10-q", "8-k", "sc 13d/a"),
+        issuer_cik_by_accession={},
+    )
+    result = discover_from_inputs((_master_input(text=text),), config)
+    manifest, issues = discovery_to_manifest(result)
+
+    assert result.errors == ()
+    assert result.held_filings == ()
+    assert issues == ()
+    assert len(result.filings) == 14
+    assert len(manifest.filings) == 13
+    shared = [item for item in manifest.filings if len(item.registrant_ids) > 1]
+    ciks = {item.registrant_id: item.cik for item in manifest.registrants}
+    assert [item.accession_number for item in shared] == ["0001021408-01-503754"]
+    assert [ciks[value] for value in shared[0].registrant_ids] == ["895421", "909465"]
+    # CIK 60512 filed three times but is one registrant.
+    assert list(ciks.values()).count("60512") == 1
+    assert result.counts_by_reason == (
+        ReasonCount(FilingReason.OUT_OF_SCOPE_FORM, "row", 6),
+    )
+
+
+def test_company_with_several_filings_is_one_registrant_with_its_latest_name() -> None:
+    rows = (
+        _row(name="New Co", filed="2025-03-01", accession="0000000001-25-000001"),
+        _row(name="Old Co", filed="2025-01-01", accession="0000000001-25-000002"),
+        _row(cik="0000000001", name="Old Co", filed="2025-02-01",
+             accession="0000000001-25-000003"),
+    )
+    for ordered in (rows, rows[::-1]):
+        result = discover_from_inputs((_rows_input(*ordered),), _config())
+        assert result.errors == ()
+        renamed = [i for i in result.warnings if i.code == "REGISTRANT_NAME_CHANGED"]
+        assert len(renamed) == 1
+        assert "0000000001" in renamed[0].message
+
+        manifest, issues = discovery_to_manifest(result)
+        assert issues == ()
+        assert [item.name for item in manifest.registrants] == ["New Co"]
+        assert len(manifest.filings) == 3
+
+
+@pytest.mark.parametrize(
+    ("second_row", "reasons"),
+    [
+        (_row(cik="2", form="10-K"), (FilingReason.FORM_TYPE_CONFLICT,)),
+        (_row(cik="2", filed="2025-01-04"), (FilingReason.FILING_DATE_CONFLICT,)),
+        (_row(name="Other Co"), (FilingReason.COMPANY_NAME_CONFLICT,)),
+        (
+            _row().replace("edgar/data/1/", "edgar/data/7/"),
+            (FilingReason.ARCHIVE_PATH_CONFLICT,),
+        ),
+        # The second row is out of scope, but it still contradicts the first.
+        (_row(cik="2", form="SC 13D/A"), (FilingReason.FORM_TYPE_CONFLICT,)),
+        (_row(cik="2", filed="2019-01-03"), (FilingReason.FILING_DATE_CONFLICT,)),
+        (
+            _row(form="10-K", filed="2025-01-04"),
+            (FilingReason.FILING_DATE_CONFLICT, FilingReason.FORM_TYPE_CONFLICT),
+        ),
+    ],
+)
+def test_contradictory_rows_hold_the_filing_back_with_reasons(
+    second_row: str, reasons: tuple[FilingReason, ...]
+) -> None:
+    kept = _row(cik="5", name="Kept Co", accession="0000000005-25-000009")
+    result = discover_from_inputs(
+        (_rows_input(_row(), second_row, kept), _accession_input()), _config()
+    )
+
+    assert [(item.accession_number, item.reasons) for item in result.held_filings] == [
+        (ACCESSION, reasons)
+    ]
+    conflicts = [i for i in result.errors if i.code == "CONFLICTING_FILING_METADATA"]
+    assert len(conflicts) == 1
+    assert all(reason in conflicts[0].message for reason in reasons)
+    # Nothing disappears: both rows and the listed documents are still in the result.
+    all_rows = {item.candidate.raw_row for item in result.filings}
+    assert len(all_rows) + len(result.out_of_scope_rows) == 3
+    assert len(result.documents) == 2
+    held_counts = {item.reason: item.count for item in result.counts_by_reason
+                   if item.unit == "filing"}
+    assert held_counts == dict.fromkeys(reasons, 1)
+
+    manifest, issues = discovery_to_manifest(result)
+    assert [item.accession_number for item in manifest.filings] == ["0000000005-25-000009"]
+    assert [item.name for item in manifest.registrants] == ["Kept Co"]
+    assert manifest.exhibits == ()
+    assert {issue.code for issue in issues} == {
+        "MANIFEST_CONFLICTING_FILING",
+        "MANIFEST_EXHIBIT_FILING_HELD",
+    }
+
+
+def test_out_of_scope_rows_are_kept_and_counted_by_reason() -> None:
+    result = discover_from_inputs(
+        (
+            _rows_input(
+                _row(),
+                _row(accession="0000000001-20-000001", filed="2020-12-31"),
+                _row(accession="0000000001-25-000002", form="4"),
+                _row(accession="0000000001-25-000003", form="4"),
+            ),
+        ),
+        _config(),
+    )
+
+    assert len(result.filings) == 1
+    assert [(row.accession_number, row.reason) for row in result.out_of_scope_rows] == [
+        ("0000000001-20-000001", FilingReason.OUT_OF_SCOPE_DATE),
+        ("0000000001-25-000002", FilingReason.OUT_OF_SCOPE_FORM),
+        ("0000000001-25-000003", FilingReason.OUT_OF_SCOPE_FORM),
+    ]
+    assert result.held_filings == ()
+    assert result.counts_by_reason == (
+        ReasonCount(FilingReason.OUT_OF_SCOPE_DATE, "row", 1),
+        ReasonCount(FilingReason.OUT_OF_SCOPE_FORM, "row", 2),
+    )
+
+
+def test_resume_gives_the_same_filings_reasons_and_counts_as_one_run() -> None:
+    first = _rows_input(
+        _row(), _row(cik="9", name="Old", accession="0000000009-25-000001"),
+        _row(accession="0000000001-25-000004", form="4"),
+    )
+    second = _rows_input(
+        _row(cik="2", form="SC 13D/A"),
+        _row(cik="9", name="New", filed="2025-02-01", accession="0000000009-25-000002"),
+        url="https://example.com/second.idx",
+    )
+    fresh = discover_from_inputs((first, second), _config())
+    resumed = resume_discovery(
+        discover_from_inputs((first,), _config()), (second,), _config()
+    )
+
+    assert resumed == fresh
+    assert len(resumed.held_filings) == 1
+    assert resumed.counts_by_reason == fresh.counts_by_reason
+    assert discovery_to_manifest(resumed) == discovery_to_manifest(fresh)
+    assert resume_discovery(resumed, (), _config()) == resumed
+
+
+@pytest.mark.parametrize("value", [[], (object(),)])
+def test_resume_rejects_malformed_out_of_scope_rows(value: object) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(
+        replace(previous, out_of_scope_rows=value), (), _config()
+    )
+    assert _codes(resumed) <= {
+        "INVALID_CHECKPOINT_COLLECTION",
+        "INVALID_CHECKPOINT_MEMBER",
+    }
+    assert resumed.errors
+
+
 def test_malformed_filing_and_conflicting_accession_are_structured() -> None:
     malformed = discover_from_inputs(
         (
             _master_input(
                 text=_master_text(
-                    path="edgar/data/0000000001/000000000125000001/C:/bad.htm"
+                    path="edgar/data/0000000001/C:/0000000001-25-000001.txt"
                 )
             ),
         ),
@@ -275,6 +469,25 @@ def test_missing_sequence_prevents_manifest_exhibit_conversion() -> None:
     assert len(manifest.exhibits) == 0
 
 
+def test_only_ex_typed_documents_become_manifest_exhibits() -> None:
+    result = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "main.htm", "sequence": "1"},
+                    {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"},
+                    {"name": "picture.jpg", "sequence": "3", "type": "GRAPHIC"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    manifest, issues = discovery_to_manifest(result)
+    assert [item.filename for item in manifest.exhibits] == ["exhibit.htm"]
+    assert [issue.code for issue in issues] == ["MANIFEST_NOT_AN_EXHIBIT"] * 2
+
+
 def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
     inputs = (_master_input(), _accession_input())
     first = discover_from_inputs(inputs, _config())
@@ -291,6 +504,36 @@ def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
 
     empty_resume = resume_discovery(resumed, (), _config())
     assert empty_resume == resumed
+
+
+def test_resume_classifies_documents_against_checkpoint_filings() -> None:
+    fresh = discover_from_inputs((_master_input(), _accession_input()), _config())
+    previous = discover_from_inputs((_master_input(),), _config())
+    resumed = resume_discovery(previous, (_accession_input(),), _config())
+
+    assert [document.role for document in resumed.documents] == [
+        DocumentRole.PRIMARY,
+        DocumentRole.EXHIBIT_CANDIDATE,
+    ]
+    assert "ORPHAN_ACCESSION_INDEX" not in _codes(resumed)
+    assert "MISSING_PRIMARY_DOCUMENT" not in _warning_codes(resumed)
+    assert resumed == fresh
+    assert discovery_to_manifest(resumed) == discovery_to_manifest(fresh)
+
+
+def test_resume_still_reports_accession_index_without_any_filing() -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    orphan = _accession_input(
+        text=_index_json(
+            {"name": "filing.htm", "sequence": "1"},
+            directory="000000000125000002",
+        ),
+        url="https://example.com/orphan/index.json",
+        accession_number="0000000001-25-000002",
+    )
+    resumed = resume_discovery(previous, (orphan,), _config())
+    assert "ORPHAN_ACCESSION_INDEX" in _codes(resumed)
+    assert len(resumed.filings) == 1
 
 
 def test_equivalent_request_permutations_are_deterministic() -> None:
@@ -1034,6 +1277,26 @@ def test_resume_checkpoint_failure_preserves_previous_errors() -> None:
     assert resumed.errors[0].location == preserved.location
 
 
+@pytest.mark.parametrize("field", ["configuration_id", "schema_version", "parser_version"])
+def test_resume_observation_config_failure_preserves_previous_errors(field: str) -> None:
+    previous = discover_from_inputs((_master_input(),), _config())
+    preserved = discover_from_inputs((_master_input(text="{"),), _config()).errors[0]
+    changed = replace(
+        previous,
+        errors=(preserved,),
+        requests=(replace(previous.requests[0], **{field: "other"}),),
+    )
+
+    resumed = resume_discovery(changed, (), _config())
+
+    assert [issue.code for issue in resumed.errors] == [
+        "DATA_BEFORE_HEADER",
+        "INVALID_CHECKPOINT_OBSERVATION",
+    ]
+    assert resumed.errors[0] == preserved
+    assert "conflicts with" in resumed.errors[1].message
+
+
 @pytest.mark.parametrize(
     ("config", "checkpoint_change", "expected_code"),
     [
@@ -1137,37 +1400,28 @@ def test_successful_accession_requests_attach_provenance_before_parsing() -> Non
         )
 
 
-def test_primary_document_requires_exact_relative_path() -> None:
-    nested = discover_from_inputs(
-        (
-            _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "subdir/filing.htm", "sequence": "1"},
-                    {"name": "filing.htm", "sequence": "2"},
-                )
-            ),
-        ),
-        _config(),
-    )
-    assert [document.role for document in nested.documents] == [
-        DocumentRole.EXHIBIT_CANDIDATE,
-        DocumentRole.PRIMARY,
-    ]
+def test_primary_document_requires_sequence_one_and_the_filing_form_type() -> None:
+    def roles(*items: object) -> tuple[list[DocumentRole], set[str]]:
+        result = discover_from_inputs(
+            (_master_input(), _accession_input(text=_index_json(*items))), _config()
+        )
+        return [document.role for document in result.documents], _warning_codes(result)
 
-    missing = discover_from_inputs(
-        (
-            _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "other.htm", "sequence": "1"},
-                )
-            ),
-        ),
-        _config(),
-    )
-    assert missing.documents[0].role == DocumentRole.EXHIBIT_CANDIDATE
-    assert "MISSING_PRIMARY_DOCUMENT" in _warning_codes(missing)
+    exhibit = {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"}
+    found, warnings = roles({"name": "any.htm", "sequence": "01", "type": "8-k"}, exhibit)
+    assert found == [DocumentRole.PRIMARY, DocumentRole.EXHIBIT_CANDIDATE]
+    assert "MISSING_PRIMARY_DOCUMENT" not in warnings
+
+    for not_primary in (
+        {"name": "filing.htm", "sequence": "2", "type": "8-K"},
+        {"name": "filing.htm", "sequence": "1", "type": "10-K"},
+        {"name": "filing.htm", "sequence": "1"},
+        {"name": "filing.htm", "type": "8-K"},
+        {"name": "0000000001-25-000001.txt", "type": "8-K"},
+    ):
+        found, warnings = roles(not_primary)
+        assert found == [DocumentRole.EXHIBIT_CANDIDATE]
+        assert "MISSING_PRIMARY_DOCUMENT" in warnings
 
 
 def test_manifest_serialization_is_deterministic_and_structured() -> None:
@@ -1177,7 +1431,7 @@ def test_manifest_serialization_is_deterministic_and_structured() -> None:
             "Synthetic Issuer",
             "8-K",
             "2025-01-03",
-            "edgar/data/0000000001/000000000125000001/filing.htm",
+            "edgar/data/0000000001/0000000001-25-000001.txt",
         )
     )
     row_two = "|".join(
@@ -1186,7 +1440,7 @@ def test_manifest_serialization_is_deterministic_and_structured() -> None:
             "Second Issuer",
             "8-K",
             "2025-01-04",
-            "edgar/data/0000000002/000000000225000002/filing.htm",
+            "edgar/data/0000000002/0000000002-25-000002.txt",
         )
     )
     master = "\n".join(
