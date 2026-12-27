@@ -72,9 +72,9 @@ def _two_occurrence_manifest():
             "CIK|Company Name|Form Type|Date Filed|Filename",
             "-" * 80,
             "0000000001|Synthetic Issuer|8-K|2025-01-03|"
-            "edgar/data/0000000001/000000000125000001/filing.htm",
+            "edgar/data/0000000001/0000000001-25-000001.txt",
             "0000000002|Synthetic Issuer Two|8-K|2025-01-04|"
-            "edgar/data/0000000002/000000000225000002/filing.htm",
+            "edgar/data/0000000002/0000000002-25-000002.txt",
             "",
         )
     )

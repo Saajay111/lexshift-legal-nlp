@@ -1,13 +1,13 @@
-# SEC Filing-Index Frame Construction v0.3.2
+# SEC Filing-Index Frame Construction v0.4.0
 
-This module parses synthetic SEC-style filing-index fixtures into deterministic
+This module parses SEC master-index text and accession listings into deterministic
 filing candidates and document-occurrence metadata. It performs no network
 access, document retrieval, legal classification, family inference, or human
 eligibility screening.
 
 ## Supported inputs
 
-### Quarterly global master index
+### Quarterly and daily master index
 
 `parse_global_master_index` accepts text with the standard five-column header:
 
@@ -15,22 +15,24 @@ eligibility screening.
 CIK|Company Name|Form Type|Date Filed|Filename
 ```
 
-It accepts the SEC-style preamble labels `Description:`, `Last Data Received:`,
-and `Comments:`, blank lines, and dash separators. Data rows must contain
+Quarterly indexes name the last column `Filename`; daily indexes name it
+`File Name`. Both are accepted.
+
+It accepts the preamble labels `Description:`, `Last Data Received:`,
+`Comments:`, `Anonymous FTP:`, and `Cloud HTTP:`, blank lines, and dash separators. Data rows must contain
 exactly five pipe-delimited fields. The supported archive path form is:
 
 ```text
-edgar/data/<path-CIK>/<18-digit-accession>/<filename>
+edgar/data/<path-CIK>/<accession>.txt
 ```
 
-After the optional `Archives/` prefix, this path must contain exactly five
-components; additional directories are not accepted. Colon-bearing components,
-including literal or percent-encoded drive syntax, are rejected.
-An optional leading slash and `Archives/` prefix are accepted. The accession
-directory is converted to the canonical string form `10-2-6`, for example
-`000000000125000001` becomes `0000000001-25-000001`.
-Both dashed and undashed accession inputs are accepted, but their ten-digit
-CIK component must be non-zero. A malformed or zero CIK in either the supplied
+The accession uses the dashed `10-2-6` form, for example
+`0000000001-25-000001`. No other path form is accepted: no leading slash,
+`Archives/` prefix, accession folder, or percent escapes. The path names the
+complete submission file, so it does not say which document is primary.
+
+For `index.json`, both dashed and undashed accession inputs are accepted. In both
+inputs, the ten-digit CIK component must be non-zero. A malformed or zero CIK in either the supplied
 accession or `directory.name` prevents document records from being emitted.
 
 The row CIK must contain 1–10 non-zero digits and is preserved as the filing
@@ -40,10 +42,11 @@ not create different registrant identities.
 The accession prefix is stored separately as `Filing.accession_prefix_cik`;
 the parser does not infer a research issuer from either value. If the row CIK
 differs from the archive path CIK, both values are retained and a warning is
-returned. If the archive path CIK conflicts with the accession directory
-prefix, the row is rejected with a validation error.
+returned. The accession prefix may differ from the path CIK, because the prefix
+often belongs to a filing agent.
 
-Filing dates must be valid `YYYY-MM-DD` dates. The parser retains unexpected
+Filing dates must be valid `YYYY-MM-DD` (quarterly) or `YYYYMMDD` (daily) dates.
+They are stored as `YYYY-MM-DD`; the raw row is kept unchanged. The parser retains unexpected
 forms and returns an `UNEXPECTED_FORM_TYPE` warning rather than filtering them.
 Exact duplicate rows and repeated accessions produce errors, but each otherwise
 valid source row remains a separate candidate record.
@@ -128,7 +131,7 @@ appropriate sources and include valid provenance.
 
 ## Identifier and identity policy
 
-- `Filing.accession_number` is derived only from the archive accession directory.
+- `Filing.accession_number` is derived only from the archive path.
 - `FilingRegistrant.cik` is copied from the global-index row, not the accession
   prefix.
 - A filing candidate ID includes source ID, optional source path, the SHA-256
@@ -171,10 +174,11 @@ intended document.
 
 ## Synthetic-format deviations and limitations
 
-- Fixtures use the pipe-delimited master-index header and
-  `edgar/data/<CIK>/<accession>/<filename>` archive path described above.
-  Other SEC path layouts are rejected rather than guessed.
-- Only the three listed master-index preamble labels are recognized; unknown
+- Master-index parsing is tested against one quarterly and one daily excerpt; see
+  `sec_real_samples.md`. Other SEC path layouts are rejected rather than guessed.
+- Real `index.json` files are not supported yet: their full-path directory names
+  are rejected.
+- Only the five listed master-index preamble labels are recognized; unknown
   pre-header lines are reported.
 - The parser reports forms outside a finite common-form set as warnings. That
   set is diagnostic only and is not an authoritative SEC form registry.

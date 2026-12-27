@@ -82,7 +82,7 @@ def _master_text(
     form: str = "8-K",
     filing_date: str = "2025-01-03",
     path: str = (
-        "edgar/data/0000000001/000000000125000001/filing.htm"
+        "edgar/data/0000000001/0000000001-25-000001.txt"
     ),
 ) -> str:
     return "\n".join(
@@ -164,7 +164,7 @@ def test_malformed_filing_and_conflicting_accession_are_structured() -> None:
         (
             _master_input(
                 text=_master_text(
-                    path="edgar/data/0000000001/000000000125000001/C:/bad.htm"
+                    path="edgar/data/0000000001/C:/0000000001-25-000001.txt"
                 )
             ),
         ),
@@ -273,6 +273,25 @@ def test_missing_sequence_prevents_manifest_exhibit_conversion() -> None:
     manifest, issues = discovery_to_manifest(result)
     assert "MANIFEST_MISSING_SEQUENCE" in {issue.code for issue in issues}
     assert len(manifest.exhibits) == 0
+
+
+def test_only_ex_typed_documents_become_manifest_exhibits() -> None:
+    result = discover_from_inputs(
+        (
+            _master_input(),
+            _accession_input(
+                text=_index_json(
+                    {"name": "main.htm", "sequence": "1"},
+                    {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"},
+                    {"name": "picture.jpg", "sequence": "3", "type": "GRAPHIC"},
+                )
+            ),
+        ),
+        _config(),
+    )
+    manifest, issues = discovery_to_manifest(result)
+    assert [item.filename for item in manifest.exhibits] == ["exhibit.htm"]
+    assert [issue.code for issue in issues] == ["MANIFEST_NOT_AN_EXHIBIT"] * 2
 
 
 def test_deterministic_rerun_and_resume_from_checkpoint() -> None:
@@ -1187,37 +1206,28 @@ def test_successful_accession_requests_attach_provenance_before_parsing() -> Non
         )
 
 
-def test_primary_document_requires_exact_relative_path() -> None:
-    nested = discover_from_inputs(
-        (
-            _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "subdir/filing.htm", "sequence": "1"},
-                    {"name": "filing.htm", "sequence": "2"},
-                )
-            ),
-        ),
-        _config(),
-    )
-    assert [document.role for document in nested.documents] == [
-        DocumentRole.EXHIBIT_CANDIDATE,
-        DocumentRole.PRIMARY,
-    ]
+def test_primary_document_requires_sequence_one_and_the_filing_form_type() -> None:
+    def roles(*items: object) -> tuple[list[DocumentRole], set[str]]:
+        result = discover_from_inputs(
+            (_master_input(), _accession_input(text=_index_json(*items))), _config()
+        )
+        return [document.role for document in result.documents], _warning_codes(result)
 
-    missing = discover_from_inputs(
-        (
-            _master_input(),
-            _accession_input(
-                text=_index_json(
-                    {"name": "other.htm", "sequence": "1"},
-                )
-            ),
-        ),
-        _config(),
-    )
-    assert missing.documents[0].role == DocumentRole.EXHIBIT_CANDIDATE
-    assert "MISSING_PRIMARY_DOCUMENT" in _warning_codes(missing)
+    exhibit = {"name": "exhibit.htm", "sequence": "2", "type": "EX-10.1"}
+    found, warnings = roles({"name": "any.htm", "sequence": "01", "type": "8-k"}, exhibit)
+    assert found == [DocumentRole.PRIMARY, DocumentRole.EXHIBIT_CANDIDATE]
+    assert "MISSING_PRIMARY_DOCUMENT" not in warnings
+
+    for not_primary in (
+        {"name": "filing.htm", "sequence": "2", "type": "8-K"},
+        {"name": "filing.htm", "sequence": "1", "type": "10-K"},
+        {"name": "filing.htm", "sequence": "1"},
+        {"name": "filing.htm", "type": "8-K"},
+        {"name": "0000000001-25-000001.txt", "type": "8-K"},
+    ):
+        found, warnings = roles(not_primary)
+        assert found == [DocumentRole.EXHIBIT_CANDIDATE]
+        assert "MISSING_PRIMARY_DOCUMENT" in warnings
 
 
 def test_manifest_serialization_is_deterministic_and_structured() -> None:
@@ -1227,7 +1237,7 @@ def test_manifest_serialization_is_deterministic_and_structured() -> None:
             "Synthetic Issuer",
             "8-K",
             "2025-01-03",
-            "edgar/data/0000000001/000000000125000001/filing.htm",
+            "edgar/data/0000000001/0000000001-25-000001.txt",
         )
     )
     row_two = "|".join(
@@ -1236,7 +1246,7 @@ def test_manifest_serialization_is_deterministic_and_structured() -> None:
             "Second Issuer",
             "8-K",
             "2025-01-04",
-            "edgar/data/0000000002/000000000225000002/filing.htm",
+            "edgar/data/0000000002/0000000002-25-000002.txt",
         )
     )
     master = "\n".join(

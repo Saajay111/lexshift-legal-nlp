@@ -1,4 +1,4 @@
-# SEC Discovery Engine v0.4.4
+# SEC Discovery Engine v0.5.0
 
 ## Scope
 
@@ -72,8 +72,10 @@ not infer issuer identity from an accession prefix.
 ### Exhibit inventory
 
 `parse_accession_index_json` supplies generic document occurrences. Discovery
-classifies an occurrence as `primary` when its exact relative path matches the
-primary filing filename from a discovered candidate. Every other occurrence is an
+classifies an occurrence as `primary` when its sequence is 1 and its type equals
+the filing's form type. The master index names only the complete submission file,
+so it cannot identify the primary document. Sequence and type are currently read
+from synthetic listings; real listings do not supply them. Every other occurrence is an
 `exhibit_candidate`; this label does not establish exhibit eligibility.
 
 The engine:
@@ -167,6 +169,8 @@ attempt numbers return structured discovery errors immediately.
 - filings retain master and accession request provenance;
 - registrants remain separate;
 - valid exhibit candidates become `ExhibitOccurrence` records;
+- a type that does not start with `EX-` prevents exhibit conversion with a
+  `MANIFEST_NOT_AN_EXHIBIT` issue;
 - missing sequences or invalid source URLs prevent exhibit conversion with a
   structured issue;
 - orphan exhibits and conflicting filing metadata are not silently emitted;
@@ -180,8 +184,8 @@ or after parsing, including successful requests whose content is malformed,
 empty, or only partially usable. A successful HTTP/request outcome does not
 assert successful parsing.
 
-When a valid accession inventory is available but contains no exact relative
-path matching the expected primary filing document, discovery emits
+When a valid accession inventory has no document with sequence 1 and the filing's
+form type, discovery emits
 `MISSING_PRIMARY_DOCUMENT`. An unrelated document with the same basename is
 not promoted to primary status.
 

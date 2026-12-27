@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import StrEnum
-from pathlib import PurePosixPath
 from urllib.parse import urljoin
 
 from lexshift.sec_filing_index import (
@@ -33,7 +32,7 @@ from lexshift.sec_schema import (
     validate_request_observation,
 )
 
-DISCOVERY_PARSER_VERSION = "0.4.4"
+DISCOVERY_PARSER_VERSION = "0.5.0"
 DISCOVERY_SCHEMA_VERSION = "0.3.3"
 DEFAULT_CONFIGURATION_ID = "lexshift-sec-discovery-v0.4"
 DEFAULT_FILING_FORM_CANDIDATES = frozenset(
@@ -513,6 +512,19 @@ def _filing_metadata_key(filing: DiscoveredFiling) -> tuple[object, ...]:
 
 def _document_source_url(source_index_url: str, relative_path: str) -> str:
     return urljoin(source_index_url, relative_path)
+
+
+def _is_primary_document(
+    record: ParsedDocumentOccurrence,
+    filing_forms: set[str],
+) -> bool:
+    """Primary means sequence 1 with the filing's own form type."""
+    return (
+        record.index_row_sequence is not None
+        and record.index_row_sequence.lstrip("0") == "1"
+        and record.document_type is not None
+        and record.document_type.casefold() in filing_forms
+    )
 
 
 def _canonical_accession(value: str) -> str:
@@ -1310,14 +1322,14 @@ def discover_from_inputs(
                 requested_url=item.requested_url,
                 request_observation_id=observation.observation_id,
             ))
-        primary_paths = {
-            PurePosixPath(filing.candidate.filing_path).name
+        filing_forms = {
+            filing.candidate.filing.form_type.casefold()
             for filing in candidate_filings
         }
         for record in parsed.records:
             role = (
                 DocumentRole.PRIMARY
-                if record.relative_path in primary_paths
+                if _is_primary_document(record, filing_forms)
                 else DocumentRole.EXHIBIT_CANDIDATE
             )
             source_url = _document_source_url(item.requested_url, record.relative_path)
@@ -1338,12 +1350,12 @@ def discover_from_inputs(
                 discovered_at=config.discovery_timestamp,
             ))
         if parsed.directory is not None and not any(
-            record.relative_path in primary_paths
+            _is_primary_document(record, filing_forms)
             for record in parsed.records
         ):
             warnings.append(_issue(
                 "MISSING_PRIMARY_DOCUMENT",
-                "accession inventory does not contain the expected primary document.",
+                "no listed document has sequence 1 and the filing's form type.",
                 "$",
                 requested_url=item.requested_url,
                 request_observation_id=observation.observation_id,
@@ -1351,7 +1363,7 @@ def discover_from_inputs(
         if not parsed.errors:
             exhibit_count = sum(
                 1 for record in parsed.records
-                if record.relative_path not in primary_paths
+                if not _is_primary_document(record, filing_forms)
             )
             if exhibit_count == 0:
                 warnings.append(_issue(
@@ -1600,6 +1612,14 @@ def discovery_to_manifest(
             issues.append(_issue(
                 "MANIFEST_ORPHAN_EXHIBIT",
                 "exhibit has no matching discovered filing.",
+                document.occurrence.provenance.record_location,
+            ))
+            continue
+        document_type = document.occurrence.document_type
+        if document_type is None or not document_type.casefold().startswith("ex-"):
+            issues.append(_issue(
+                "MANIFEST_NOT_AN_EXHIBIT",
+                "schema exhibit conversion requires an EX- document type.",
                 document.occurrence.provenance.record_location,
             ))
             continue
