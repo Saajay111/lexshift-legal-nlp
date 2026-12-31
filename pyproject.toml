@@ -22,6 +22,7 @@ lexshift-convert-cuad = "lexshift.cuad_convert:main"
 lexshift-prepare-cuad = "lexshift.cuad_prepare:main"
 lexshift-align-cuad = "lexshift.cuad_align:main"
 lexshift-download-cuad-text = "lexshift.cuad_download:main"
+lexshift-label-sec = "lexshift.sec_labeling_page:main"
 
 [project.optional-dependencies]
 data = [

@@ -105,6 +105,7 @@ See [the project roadmap](docs/project_roadmap.md) for detailed gates.
 - [CUAD dataset intake guide](docs/data_intake.md)
 - [Reproducibility protocol](docs/reproducibility.md)
 - [Research ethics and data governance](docs/data_governance.md)
+- [Labeling the SEC practice contracts](docs/sec_labeling.md)
 
 ## Scope and disclaimer
 
