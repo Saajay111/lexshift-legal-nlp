@@ -52,11 +52,21 @@ const error=document.getElementById('error'),clock=document.getElementById('cloc
 const idle=Number(document.body.dataset.idle)*1000;
 let saved=Number(document.body.dataset.seconds),finished=document.body.dataset.finished==='1';
 let waiting=0,last=performance.now(),touched=last,queue=Promise.resolve();
+// Some browsers report no focus on a page just opened, so wait for focus to be lost.
+let behind=false;
 function show(message){error.textContent=message;error.hidden=!message}
+// Bring the time up to this moment, and say whether it is being counted.
+function tick(){
+  const now=performance.now(),gone=Math.min(2,(now-last)/1000);last=now;
+  const active=!finished&&!document.hidden&&!behind&&now-touched<idle;
+  if(active)waiting+=gone;
+  return active;
+}
 function take(){const s=Math.min(60,Math.round(waiting*10)/10);waiting=Math.max(0,waiting-s);
 return s}
 function send(body,after){
   const change=body.action!=='reading';
+  tick();
   if(change)panel.inert=true;
   queue=queue.then(async()=>{
     const seconds=take(),focus=document.activeElement&&document.activeElement.id;
@@ -82,7 +92,11 @@ function send(body,after){
 let lastPanel=panel.innerHTML;
 for(const name of ['mousemove','mousedown','keydown','wheel','touchmove'])
   addEventListener(name,()=>{touched=performance.now()},{passive:true,capture:true});
+addEventListener('blur',()=>{tick();behind=true});
+for(const name of ['focus','keydown','mousedown'])
+  addEventListener(name,()=>{if(behind){tick();behind=false}},{capture:true});
 function away(){
+  if(!document.hidden)tick();
   if(finished||waiting<0.1)return;
   const seconds=take();
   if(navigator.sendBeacon(location.pathname,JSON.stringify({action:'reading',seconds})))
@@ -90,9 +104,7 @@ function away(){
   else waiting+=seconds;
 }
 setInterval(()=>{
-  const now=performance.now(),gone=Math.min(2,(now-last)/1000);last=now;
-  const active=!finished&&!document.hidden&&document.hasFocus()&&now-touched<idle;
-  if(active)waiting+=gone;
+  const active=tick();
   if(waiting>=15&&!finished)send({action:'reading'});
   const total=Math.floor(saved+waiting);
   const part=String(total%60).padStart(2,'0');
