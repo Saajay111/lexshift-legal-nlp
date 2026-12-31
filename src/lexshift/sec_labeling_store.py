@@ -6,20 +6,14 @@ The file is only added to. The last line for each question is the answer in use,
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from pathlib import Path
 
+from lexshift.labeling_log import LabelLog, check_seconds
 from lexshift.sec_labeling_inputs import Guide, SecContract
 
 ANSWERS = {"present": "Present", "absent": "Absent", "cannot_tell": "Cannot tell"}
-MAX_SECONDS = 60
-_LABELER_ID = re.compile(r"L[1-9][0-9]?")
 
 
 @dataclass(frozen=True)
@@ -53,42 +47,17 @@ def _passages(values: Sequence[Passage]) -> list[dict]:
     return [{"start": p.start, "end": p.end, "text": p.text} for p in values]
 
 
-class LabelStore:
+class LabelStore(LabelLog):
     """One labeler's answers. Each change is on disk before the method returns."""
 
     def __init__(
         self, folder: Path, labeler_id: str, contracts: Sequence[SecContract], guide: Guide
     ) -> None:
-        if not _LABELER_ID.fullmatch(labeler_id):
-            raise ValueError("Use a labeler ID from L1 to L99, not a name.")
-        self.labeler_id = labeler_id
-        self.path = folder / f"labels_{labeler_id}.jsonl"
+        super().__init__(folder, labeler_id)
         self.guide = guide
         self.contracts = {item.contract_id: item for item in contracts}
         self.states = {name: ContractState() for name in self.contracts}
-        self._lock = threading.RLock()
-        self._size = 0
-        if self.path.exists():
-            self._load()
-
-    def _load(self) -> None:
-        data = self.path.read_bytes()
-        whole = data[:data.rfind(b"\n") + 1]
-        for number, line in enumerate(whole.splitlines(), 1):
-            try:
-                event = json.loads(line)
-                labeler = event["labeler_id"]
-                if labeler == self.labeler_id:
-                    self._apply(event)
-            except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                raise ValueError(f"{self.path.name} is damaged at line {number}.") from None
-            if labeler != self.labeler_id:
-                raise ValueError(f"{self.path.name} holds another labeler's answers.")
-        if whole != data:
-            # The page never confirmed a line that was cut off while being written.
-            with self.path.open("r+b") as handle:
-                handle.truncate(len(whole))
-        self._size = len(whole)
+        self._load()
 
     def _apply(self, event: dict) -> None:
         name, kind = event["contract_id"], event["event"]
@@ -119,24 +88,13 @@ class LabelStore:
             "event": kind,
             "labeler_id": self.labeler_id,
             "contract_id": name,
-            "saved_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "saved_at": self._now(),
             "active_seconds": self.states[name].active_seconds,
             **values,
         }
         if kind == "finished":
             event["result"] = self._result(name, str(event["saved_at"]))
-        line = json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n"
-        with self.path.open("ab") as handle:
-            if os.fstat(handle.fileno()).st_size != self._size:
-                raise ValueError(
-                    f"{self.path.name} was changed by another program. Close the other "
-                    "labeling page, then start this one again."
-                )
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
-        self._size += len(line)
-        self._apply(event)
+        self._append(event)
 
     def _state(self, name: str) -> ContractState:
         if name not in self.states:
@@ -190,8 +148,7 @@ class LabelStore:
 
     def reading(self, name: str, seconds: float) -> None:
         """Add active reading time. A finished contract's time no longer changes."""
-        if not 0 <= seconds <= MAX_SECONDS:
-            raise ValueError("Impossible reading time.")
+        check_seconds(seconds)
         with self._lock:
             if name in self.states and self.states[name].finished_at is None and seconds:
                 state = self._state(name)
