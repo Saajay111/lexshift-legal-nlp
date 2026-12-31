@@ -106,6 +106,7 @@ See [the project roadmap](docs/project_roadmap.md) for detailed gates.
 - [Reproducibility protocol](docs/reproducibility.md)
 - [Research ethics and data governance](docs/data_governance.md)
 - [Labeling the SEC practice contracts](docs/sec_labeling.md)
+- [Checking the practice passages](docs/passage_check.md)
 
 ## Scope and disclaimer
 
